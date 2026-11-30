@@ -716,3 +716,82 @@ fn fills_only_safe_metadata_preserves_exact_bytes_and_can_revert_each_page() {
             == Some("2026-07-01")
     );
 }
+
+#[test]
+fn knowledge_graph_excludes_unlinked_and_human_only_noise_while_keeping_wiki_bridges() {
+    let dir = TestDir::new();
+    let mut cfg = VaultConfig::unbound("90-raw".into());
+    cfg.wiki_roots = vec!["70-knowledge".into()];
+    cfg.raw_dirs = vec!["90-raw".into()];
+    cfg.human_dirs = vec!["10-people".into(), "20-projects".into()];
+    cfg.clips_dir = "90-raw/clips".into();
+    write(
+        &dir,
+        ".wikra/config.json",
+        &serde_json::to_string_pretty(&cfg).unwrap(),
+    );
+    write(&dir, "90-raw/Clip1.md", "# 原文\n\n第一段关键原始依据。");
+    write(
+        &dir,
+        "70-knowledge/ConceptA.md",
+        "# 概念 A\n\n参见 [[ConceptB]] 与 [[20-projects/LinkedProj|项目]]。[^c1]\n\n[^c1]: [[90-raw/Clip1|原文]] —— “第一段关键原始依据。”\n",
+    );
+    write(&dir, "70-knowledge/ConceptB.md", "# 概念 B\n\n补充说明。");
+    write(
+        &dir,
+        "70-knowledge/OrphanWiki.md",
+        "# 孤立知识页\n\n暂无双链。",
+    );
+    write(
+        &dir,
+        "20-projects/LinkedProj.md",
+        "# 关联项目\n\n被知识页引用。",
+    );
+    write(
+        &dir,
+        "20-projects/Meeting.md",
+        "# 会议纪要\n\n仅指向 [[20-projects/ProjectReadme|总览]]。",
+    );
+    write(&dir, "20-projects/ProjectReadme.md", "# 项目总览");
+    write(
+        &dir,
+        "10-people/Alice.md",
+        "# Alice\n\n无任何关联的人工档案。",
+    );
+
+    let storage = Storage::open(&dir.0, Path::new("90-raw"), STATE_DIR).unwrap();
+    let graph = storage.get_knowledge_graph(false).unwrap();
+    let has_node = |path: &str| graph.nodes.iter().find(|node| node.id == path);
+
+    assert_eq!(
+        has_node("70-knowledge/ConceptA.md").unwrap().zone,
+        Zone::Wiki
+    );
+    assert_eq!(
+        has_node("70-knowledge/ConceptB.md").unwrap().zone,
+        Zone::Wiki
+    );
+    let orphan = has_node("70-knowledge/OrphanWiki.md").unwrap();
+    assert_eq!(orphan.zone, Zone::Wiki);
+    assert!(orphan.is_orphan);
+
+    let linked_proj = has_node("20-projects/LinkedProj.md").unwrap();
+    assert_eq!(linked_proj.zone, Zone::Human);
+    assert_eq!(linked_proj.degree, 1);
+    assert!(!linked_proj.is_orphan);
+
+    let raw_clip = has_node("90-raw/Clip1.md").unwrap();
+    assert_eq!(raw_clip.zone, Zone::Raw);
+    assert_eq!(raw_clip.degree, 1);
+
+    assert!(has_node("20-projects/Meeting.md").is_none());
+    assert!(has_node("20-projects/ProjectReadme.md").is_none());
+    assert!(has_node("10-people/Alice.md").is_none());
+    assert!(
+        !graph
+            .edges
+            .iter()
+            .any(|edge| edge.from == "20-projects/Meeting.md"
+                && edge.to == "20-projects/ProjectReadme.md")
+    );
+}

@@ -1,11 +1,18 @@
 <script setup lang="ts">
 import { closeCompletion, completionStatus, startCompletion } from '@codemirror/autocomplete'
 import { history, historyKeymap, insertNewline, standardKeymap } from '@codemirror/commands'
-import { markdownLanguage } from '@codemirror/lang-markdown'
+import { markdownLanguage, pasteURLAsLink } from '@codemirror/lang-markdown'
 import { Compartment, EditorState, Text } from '@codemirror/state'
 import { EditorView, keymap, placeholder } from '@codemirror/view'
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { captureMarkdown } from './captureMarkdown'
+import {
+  backspaceMarkdownList,
+  continueMarkdownListOnEnter,
+  dedentMarkdownList,
+  indentMarkdownList,
+  markdownListExtension,
+} from './editor/markdownList'
 import { createWikilinkAutocomplete, hasWikilinkTrigger } from './editor/wikilinkComplete'
 import type { WikilinkCandidate } from './m2'
 
@@ -82,7 +89,26 @@ function finishComposition(event: CompositionEvent) {
 }
 
 function newEditorState(doc: Text, lineSeparator: '\r\n' | '\n') {
-  const enter = (editor: EditorView) => !editor.state.readOnly && insertNewline(editor)
+  const handleEnter = (editor: EditorView) => {
+    if (composing || editor.state.readOnly || completionStatus(editor.state) === 'active') return false
+    return continueMarkdownListOnEnter(editor) || insertNewline(editor)
+  }
+  const handleShiftEnter = (editor: EditorView) => {
+    if (composing || editor.state.readOnly) return false
+    return insertNewline(editor)
+  }
+  const handleBackspace = (editor: EditorView) => {
+    if (composing || editor.state.readOnly || completionStatus(editor.state) === 'active') return false
+    return backspaceMarkdownList(editor)
+  }
+  const handleTab = (editor: EditorView) => {
+    if (composing || editor.state.readOnly || completionStatus(editor.state) === 'active') return false
+    return indentMarkdownList(editor)
+  }
+  const handleShiftTab = (editor: EditorView) => {
+    if (composing || editor.state.readOnly || completionStatus(editor.state) === 'active') return false
+    return dedentMarkdownList(editor)
+  }
   const nonce = document.querySelector<HTMLStyleElement>('#capture-editor-style')?.nonce
   return EditorState.create({
     doc,
@@ -95,6 +121,8 @@ function newEditorState(doc: Text, lineSeparator: '\r\n' | '\n') {
       placeholderConfig.of(placeholder(props.placeholderText)),
       editable.of(editMode()),
       markdownLanguage,
+      markdownListExtension,
+      pasteURLAsLink,
       captureMarkdown,
       createWikilinkAutocomplete({
         getCandidates: () => props.wikilinkCandidates ?? [],
@@ -103,7 +131,9 @@ function newEditorState(doc: Text, lineSeparator: '\r\n' | '\n') {
       }),
       history(),
       keymap.of([
-        { key: 'Enter', run: enter, shift: enter },
+        { key: 'Enter', run: handleEnter, shift: handleShiftEnter },
+        { key: 'Backspace', run: handleBackspace },
+        { key: 'Tab', run: handleTab, shift: handleShiftTab },
         ...standardKeymap,
         ...historyKeymap,
       ]),
@@ -217,5 +247,6 @@ defineExpose({
 .capture-editor :deep(.cm-md-link) { color: var(--accent); text-decoration: underline; }
 .capture-editor :deep(.cm-md-wikilink) { color: var(--accent); }
 .capture-editor :deep(.cm-md-marker) { color: var(--accent); }
+.capture-editor :deep(.cm-md-task-toggle) { cursor: pointer; }
 .capture-editor :deep(.cm-md-syntax) { color: var(--accent); opacity: 0.78; }
 </style>

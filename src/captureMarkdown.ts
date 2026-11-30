@@ -4,29 +4,58 @@ import { Decoration, EditorView, ViewPlugin, WidgetType } from '@codemirror/view
 import type { DecorationSet, ViewUpdate } from '@codemirror/view'
 
 class MarkdownMarker extends WidgetType {
-  constructor(readonly glyph: string, readonly label?: string) { super() }
+  constructor(readonly glyph: string) { super() }
 
   toDOM(view: EditorView) {
     const marker = view.dom.ownerDocument.createElement('span')
     marker.className = 'cm-md-marker'
     marker.textContent = this.glyph
-    if (this.label) {
-      marker.setAttribute('role', 'img')
-      marker.setAttribute('aria-label', this.label)
-    } else {
-      marker.setAttribute('aria-hidden', 'true')
-    }
+    marker.setAttribute('aria-hidden', 'true')
     return marker
   }
 
   ignoreEvent() { return false }
 }
 
+class TaskCheckboxMarker extends WidgetType {
+  constructor(readonly checked: boolean, readonly from: number) { super() }
+
+  eq(other: TaskCheckboxMarker) {
+    return this.checked === other.checked && this.from === other.from
+  }
+
+  toDOM(view: EditorView) {
+    const marker = view.dom.ownerDocument.createElement('span')
+    marker.className = 'cm-md-marker cm-md-task-toggle'
+    marker.textContent = this.checked ? '☑' : '☐'
+    marker.setAttribute('role', 'checkbox')
+    marker.setAttribute('aria-checked', String(this.checked))
+    marker.setAttribute('aria-label', this.checked ? '已完成，点击切换' : '未完成，点击切换')
+    marker.addEventListener('mousedown', (event) => {
+      if (event.button !== 0 || view.state.readOnly) return
+      event.preventDefault()
+      event.stopPropagation()
+      view.dispatch({
+        changes: {
+          from: this.from,
+          to: this.from + 3,
+          insert: this.checked ? '[ ]' : '[x]',
+        },
+        userEvent: 'input',
+      })
+    })
+    return marker
+  }
+
+  ignoreEvent(event: Event) {
+    return event.type === 'mousedown'
+  }
+}
+
 const hidden = Decoration.replace({})
 const bullet = Decoration.replace({ widget: new MarkdownMarker('•') })
 const quote = Decoration.replace({ widget: new MarkdownMarker('│') })
-const checked = Decoration.replace({ widget: new MarkdownMarker('☑', '已完成') })
-const unchecked = Decoration.replace({ widget: new MarkdownMarker('☐', '未完成') })
+const orderedMarker = Decoration.mark({ class: 'cm-md-marker' })
 const syntax = Decoration.mark({ class: 'cm-md-syntax' })
 const h1 = Decoration.line({ class: 'cm-md-h1' })
 const h2 = Decoration.line({ class: 'cm-md-h2' })
@@ -130,10 +159,16 @@ export function buildCaptureDecorations(state: EditorState, from: number, to: nu
           if (node.node.parent?.parent?.name === 'BulletList') {
             if (node.node.nextSibling?.name === 'Task') decorateMarker(from, skipSpace(to))
             else decorateMarker(from, to, bullet)
-          } else decorateMarker(from, to, null)
+          } else decorate(from, to, orderedMarker)
           break
         case 'TaskMarker':
-          decorateMarker(from, to, doc.sliceString(from, to) === '[ ]' ? unchecked : checked)
+          decorateMarker(
+            from,
+            to,
+            Decoration.replace({
+              widget: new TaskCheckboxMarker(doc.sliceString(from, to) !== '[ ]', from),
+            }),
+          )
           break
         case 'Link':
         case 'Autolink': {

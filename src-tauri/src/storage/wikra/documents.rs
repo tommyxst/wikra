@@ -892,6 +892,7 @@ impl Storage {
         let mut incoming = vec![HashSet::new(); catalog.docs.len()];
         let mut evidence: HashMap<(usize, &str), BTreeSet<usize>> = HashMap::new();
         let mut linked = HashSet::new();
+        let has_wiki_roots = !catalog.config.wiki_roots.is_empty();
         let included = |doc: &Document| include_meta || !doc.meta();
         let mut seen_edges = HashSet::new();
         let mut seen_gaps = HashSet::new();
@@ -906,17 +907,22 @@ impl Storage {
                 if from == to
                     || !included(target)
                     || doc.raw() && target.raw()
+                    || (has_wiki_roots && doc.zone != Zone::Wiki && target.zone != Zone::Wiki)
                     || !seen_edges.insert((from, to, kind, label, snippet))
                 {
                     continue;
                 }
                 degree[from] += 1;
                 degree[to] += 1;
-                if doc.knowledge_page() {
-                    incoming[to].insert(from);
-                    if kind == "citation" && target.raw() && !snippet.is_empty() {
-                        evidence.entry((to, snippet)).or_default().insert(from);
+                if has_wiki_roots {
+                    if doc.knowledge_page() {
+                        incoming[to].insert(from);
+                        if kind == "citation" && target.raw() && !snippet.is_empty() {
+                            evidence.entry((to, snippet)).or_default().insert(from);
+                        }
                     }
+                } else if !doc.raw() && !doc.meta() {
+                    incoming[to].insert(from);
                 }
                 if kind == "link" {
                     linked.insert((from.min(to), from.max(to)));
@@ -986,14 +992,30 @@ impl Storage {
             .docs
             .iter()
             .enumerate()
-            .filter(|(id, doc)| included(doc) && (!doc.raw() || degree[*id] > 0))
-            .map(|(id, doc)| GraphNodeDto {
-                id: doc.path.clone(),
-                title: doc.title.clone(),
-                doc_type: doc.doc_type.clone(),
-                degree: degree[id],
-                is_hub: doc.knowledge_page() && incoming[id].len() >= 3,
-                is_orphan: doc.knowledge_page() && degree[id] == 0,
+            .filter(|(id, doc)| {
+                included(doc)
+                    && if has_wiki_roots {
+                        doc.zone == Zone::Wiki || degree[*id] > 0
+                    } else {
+                        !doc.raw() || degree[*id] > 0
+                    }
+            })
+            .map(|(id, doc)| {
+                let eligible = if has_wiki_roots {
+                    doc.knowledge_page()
+                } else {
+                    !doc.raw() && !doc.meta()
+                };
+                GraphNodeDto {
+                    id: doc.path.clone(),
+                    title: doc.title.clone(),
+                    zone: doc.zone,
+                    folder: parent_dir(&doc.path).to_owned(),
+                    doc_type: doc.doc_type.clone(),
+                    degree: degree[id],
+                    is_hub: eligible && incoming[id].len() >= 3,
+                    is_orphan: eligible && degree[id] == 0,
+                }
             })
             .collect();
         Ok(KnowledgeGraphDto { nodes, edges, gaps })

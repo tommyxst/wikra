@@ -149,7 +149,7 @@ impl Storage {
             .get_knowledge_graph(false)?
             .nodes
             .into_iter()
-            .filter(|node| node.is_orphan)
+            .filter(|node| node.is_orphan && node.zone == Zone::Wiki)
         {
             let id = format!("orphan:{}", node.id);
             if !dismissed.contains(&id) {

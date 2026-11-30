@@ -608,6 +608,8 @@ pub(crate) struct TeachbackTurnDto {
 pub(crate) struct GraphNodeDto {
     pub id: String,
     pub title: String,
+    pub zone: Zone,
+    pub folder: String,
     pub doc_type: String,
     pub degree: usize,
     pub is_hub: bool,

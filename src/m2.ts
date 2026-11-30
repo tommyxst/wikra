@@ -745,6 +745,8 @@ export interface TeachbackTurn {
 export interface GraphNode {
   id: string
   title: string
+  zone: VaultZone
+  folder: string
   docType: string
   degree: number
   isHub: boolean
