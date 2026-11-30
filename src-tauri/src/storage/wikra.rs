@@ -9,8 +9,12 @@ pub(crate) mod documents;
 pub(crate) mod inbox;
 pub(crate) mod lint;
 pub(crate) mod markdown;
+mod metadata_backfill;
 pub(crate) mod organize;
+mod vault_mapping;
 
+#[cfg(test)]
+mod p05_tests;
 #[cfg(test)]
 mod p0_tests;
 #[cfg(test)]
@@ -144,10 +148,29 @@ impl MarkdownEdit {
         allow_create: bool,
         stage: &'static str,
     ) -> Result<Self, StorageError> {
+        let loaded = files.vault.read().unwrap();
+        Self::load_in(
+            files,
+            relative_path,
+            allow_create,
+            stage,
+            &loaded.config,
+            |zone| zone != Zone::Exclude,
+        )
+    }
+
+    fn load_in(
+        files: &WorkspaceFiles,
+        relative_path: &str,
+        allow_create: bool,
+        stage: &'static str,
+        config: &VaultConfig,
+        allowed: impl Fn(Zone) -> bool,
+    ) -> Result<Self, StorageError> {
         let target = if allow_create {
-            files.create_markdown_target(relative_path)
+            files.markdown_target_with(relative_path, config, allowed, true)
         } else {
-            files.markdown_file(relative_path)
+            files.markdown_file_with(relative_path, config, allowed)
         };
         let read_error = |err: io::Error| {
             if err.kind() == io::ErrorKind::NotFound && !allow_create {
@@ -204,7 +227,8 @@ impl MarkdownBatch {
                 let failure = if err.kind() == io::ErrorKind::AlreadyExists
                     || err.kind() == io::ErrorKind::NotFound && edit.before.is_some()
                 {
-                    conflict(stage, "Markdown 已在外部被修改，请刷新后重试")
+                    let message = format!("Markdown「{}」已在外部被修改，请刷新后重试", edit.key);
+                    error("VERSION_CONFLICT", stage, None, true, message, err)
                 } else {
                     error(
                         "WRITE_FAILED",

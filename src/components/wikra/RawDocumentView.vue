@@ -21,6 +21,7 @@ const emit = defineEmits<{
   toggleWidth: []
   openExternalUrl: [url: string]
   openWiki: [path: string]
+  openWikilink: [target: string]
   reorganize: [path: string]
 }>()
 
@@ -109,7 +110,7 @@ function wikiTitle(path: string): string {
               :session="session"
               :base-path="doc.path"
               hide-frontmatter
-              @wikilink="emit('openWiki', $event)"
+              @wikilink="emit('openWikilink', $event)"
             />
           </div>
         </article>

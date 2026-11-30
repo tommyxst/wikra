@@ -84,6 +84,30 @@ fn content(value: &Value) -> &Value {
     &value["result"]["structuredContent"]
 }
 
+fn live_exchange(root: &Path, action: impl FnOnce(&mut dyn FnMut(Value) -> Value)) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wikra-mcp"))
+        .arg("--vault")
+        .arg(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    action(&mut |request| {
+        writeln!(stdin, "{request}").unwrap();
+        stdin.flush().unwrap();
+        let mut text = String::new();
+        stdout.read_line(&mut text).unwrap();
+        serde_json::from_str(&text).unwrap()
+    });
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+}
+
 #[test]
 fn real_stdio_round_trip_without_creating_or_migrating_state_files() {
     let vault = Vault::new();
@@ -93,6 +117,7 @@ fn real_stdio_round_trip_without_creating_or_migrating_state_files() {
     )
     .unwrap();
     fs::write(vault.0.join("SCHEMA.md"), "# Vault schema").unwrap();
+    fs::write(vault.0.join("README.md"), "# Human root never exported").unwrap();
     fs::write(
         vault.0.join(".flash-marking-down/Hidden.md"),
         "# Secret never exported",
@@ -115,9 +140,10 @@ fn real_stdio_round_trip_without_creating_or_migrating_state_files() {
         rpc(8, "resources/read", json!({"uri":"wikra://vault/index"})),
         rpc(9, "unknown", json!({})),
         call(10, "search", json!({"query":"q","limit":21})),
+        call(11, "read_page", json!({"path":"README.md"})),
     ];
     let result = exchange(&vault.0, &calls);
-    assert_eq!(result.len(), 10);
+    assert_eq!(result.len(), 11);
     assert_eq!(result[0]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(result[1]["result"], json!({}));
     assert_eq!(
@@ -148,6 +174,7 @@ fn real_stdio_round_trip_without_creating_or_migrating_state_files() {
     );
     assert_eq!(result[8]["error"]["code"], -32601);
     assert_eq!(result[9]["error"]["code"], -32602);
+    assert_eq!(result[10]["result"]["isError"], true);
     assert!(!vault.0.join(".wikra").exists());
     assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
 
@@ -194,7 +221,7 @@ fn real_stdio_enforces_quote_only_and_explicit_folder_privacy() {
     )
     .unwrap();
     drop(wikra::storage::Storage::open(&vault.0, Path::new("raw/notes"), ".wikra").unwrap());
-    let state = vault.0.join(".flash-marking-down");
+    let state = vault.0.join(".wikra");
     let db_path = state.join("state.sqlite");
     let requests = [
         rpc(1, "initialize", json!({"protocolVersion":"unrecognized"})),
@@ -233,12 +260,7 @@ fn real_stdio_enforces_quote_only_and_explicit_folder_privacy() {
     assert_eq!(evidence["paragraph"], Value::Null);
     assert!(!result[4].to_string().contains("Previous context"));
     assert_eq!(result[5]["result"]["isError"], true);
-    assert!(
-        content(&result[6])["body"]
-            .as_str()
-            .unwrap()
-            .contains("Existing Obsidian knowledge page outside wiki/.")
-    );
+    assert_eq!(result[6]["result"]["isError"], true);
 
     let conn = Connection::open(&db_path).unwrap();
     conn.execute(
@@ -275,6 +297,22 @@ fn real_stdio_enforces_quote_only_and_explicit_folder_privacy() {
     assert_eq!(fs::read(&db_path).unwrap(), before);
     assert!(!state.join("state.sqlite-wal").exists());
     assert!(!state.join("state.sqlite-shm").exists());
+    fs::write(
+        state.join("config.json"),
+        json!({
+            "version":1, "wiki_roots":["wiki","notes-obsidian"], "raw_dirs":["raw"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bound = exchange(&vault.0, &requests);
+    assert!(
+        content(&bound[6])["body"]
+            .as_str()
+            .unwrap()
+            .contains("Existing Obsidian knowledge page")
+    );
+    assert_eq!(bound[3]["result"]["isError"], true);
 }
 
 #[test]
@@ -284,7 +322,7 @@ fn running_stdio_observes_raw_permission_revocation_during_wal_use() {
     fs::write(vault.0.join(raw), "# Live\n\nprivate context").unwrap();
     let storage =
         wikra::storage::Storage::open(&vault.0, Path::new("raw/notes"), ".wikra").unwrap();
-    let path = vault.0.join(".flash-marking-down/state.sqlite");
+    let path = vault.0.join(".wikra/state.sqlite");
     let mut db = Connection::open(path).unwrap();
     db.execute(
         "INSERT INTO workspace_settings VALUES ('mcp_raw_allow', '[\"raw/share\"]')",
@@ -335,4 +373,173 @@ fn running_stdio_observes_raw_permission_revocation_during_wal_use() {
     drop(stdin);
     assert!(child.wait_with_output().unwrap().status.success());
     drop(storage);
+}
+
+#[test]
+fn real_stdio_d1_matrix_blocks_unbound_or_damaged_vaults_and_preserves_db_bytes() {
+    let vault = Vault::new();
+    let custom = "70-knowledge/Local.md";
+    fs::create_dir(vault.0.join("70-knowledge")).unwrap();
+    fs::write(vault.0.join(custom), "# Matrix marker").unwrap();
+    fs::remove_dir(vault.0.join("wiki/concepts")).unwrap();
+    fs::remove_dir(vault.0.join("wiki")).unwrap();
+    let requests = [
+        rpc(1, "initialize", json!({"protocolVersion":"2025-11-25"})),
+        rpc(2, "ping", json!({})),
+        rpc(3, "tools/list", json!({})),
+        call(4, "search", json!({"query":"Matrix marker"})),
+        call(5, "read_page", json!({"path":custom})),
+        call(
+            6,
+            "get_evidence",
+            json!({"citationRef":format!("{custom}#ref")}),
+        ),
+        rpc(7, "resources/read", json!({"uri":"wikra://vault/index"})),
+        rpc(8, "resources/list", json!({})),
+    ];
+    let sidecar = exchange(&vault.0, &requests);
+    assert_eq!(content(&sidecar[3])["hits"], json!([]));
+    assert_eq!(sidecar[4]["result"]["isError"], true);
+    assert_eq!(sidecar[5]["result"]["isError"], true);
+    assert_eq!(sidecar[6]["error"]["code"], -32002);
+    assert_eq!(sidecar[7]["result"]["resources"], json!([]));
+    assert!(!vault.0.join(".wikra").exists());
+
+    fs::create_dir(vault.0.join("wiki")).unwrap();
+    fs::write(vault.0.join("wiki/Default.md"), "# Matrix marker").unwrap();
+    let standard = exchange(&vault.0, &requests);
+    assert_eq!(content(&standard[3])["hits"][0]["path"], "wiki/Default.md");
+    assert_eq!(standard[4]["result"]["isError"], true);
+
+    let state = vault.0.join(".wikra");
+    fs::create_dir(&state).unwrap();
+    let path = state.join("config.json");
+    let config =
+        json!({"version":1, "wiki_roots":["70-knowledge"], "raw_dirs":["raw"]}).to_string();
+    fs::write(&path, &config).unwrap();
+    assert_eq!(
+        content(&exchange(&vault.0, &requests)[3])["indexState"],
+        "files_only"
+    );
+    let storage = wikra::storage::Storage::open(&vault.0, Path::new("notes"), ".wikra").unwrap();
+    drop(storage);
+    let db_path = state.join("state.sqlite");
+    let db = Connection::open(&db_path).unwrap();
+    db.execute(
+        "INSERT INTO workspace_settings VALUES ('vault_config_migrated','1')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let db_bytes = fs::read(&db_path).unwrap();
+    let configured = exchange(&vault.0, &requests);
+    assert_eq!(content(&configured[3])["indexState"], "db");
+    assert_eq!(content(&configured[3])["hits"][0]["path"], custom);
+    assert_eq!(fs::read_to_string(&path).unwrap(), config);
+    assert_eq!(fs::read(&db_path).unwrap(), db_bytes);
+
+    let assert_closed = |responses: Vec<Value>| {
+        assert_eq!(responses[0]["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(responses[1]["result"], json!({}));
+        assert_eq!(responses[2]["result"]["tools"].as_array().unwrap().len(), 3);
+        for reply in &responses[3..6] {
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+        }
+        for reply in &responses[6..] {
+            assert_eq!(reply["error"]["code"], -32002, "{reply}");
+        }
+    };
+    fs::write(&path, "{ damaged").unwrap();
+    assert_closed(exchange(&vault.0, &requests));
+    fs::remove_file(&path).unwrap();
+    assert_closed(exchange(&vault.0, &requests));
+    assert_eq!(fs::read(&db_path).unwrap(), db_bytes);
+    assert_eq!(fs::read_dir(state).unwrap().count(), 1);
+}
+
+#[test]
+fn running_stdio_reads_each_config_change_and_equal_length_renames_before_serving() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let vault = Vault::new();
+    let raw = "raw/share/Evidence.md";
+    let quoted = "wiki/concepts/Source.md";
+    let other = "kb/Extra.md";
+    fs::create_dir(vault.0.join("kb")).unwrap();
+    fs::write(vault.0.join(other), "# Additional root").unwrap();
+    fs::write(vault.0.join(raw), "前一段\n\n逐字核验，私密上下文。").unwrap();
+    fs::write(
+        vault.0.join(quoted),
+        format!("# Source\n\n[^w1]: [出处](<{raw}>) —— “逐字核验”"),
+    )
+    .unwrap();
+    let state = vault.0.join(".wikra");
+    fs::create_dir(&state).unwrap();
+    let config_path = state.join("config.json");
+    let mut config = json!({
+        "version":1, "wiki_roots":["wiki","kb"], "raw_dirs":["raw"], "mcp_raw_allow":["raw/share"]
+    });
+    let save = |config: &Value| fs::write(&config_path, config.to_string()).unwrap();
+    save(&config);
+
+    live_exchange(&vault.0, |request| {
+        let read = |id, path| call(id, "read_page", json!({"path":path}));
+        let search = |id| call(id, "search", json!({"query":"Source"}));
+        let evidence = |id| {
+            call(
+                id,
+                "get_evidence",
+                json!({"citationRef":format!("{quoted}#w1")}),
+            )
+        };
+        assert_eq!(content(&request(evidence(1)))["context"], "paragraph");
+        assert_eq!(content(&request(read(2, other)))["path"], other);
+        let original_bytes = fs::read(&config_path).unwrap();
+        assert_eq!(content(&request(search(3)))["indexState"], "files_only");
+        assert_eq!(fs::read(&config_path).unwrap(), original_bytes);
+
+        config["mcp_raw_allow"] = json!(["raw/other"]);
+        save(&config);
+        assert_eq!(
+            fs::metadata(&config_path).unwrap().len() as usize,
+            original_bytes.len()
+        );
+        let revoked = request(evidence(4));
+        assert_eq!(content(&revoked)["verified"], true);
+        assert_eq!(content(&revoked)["context"], "quote");
+        assert_eq!(content(&revoked)["reason"], "raw 未授权");
+        assert!(!revoked.to_string().contains("私密上下文"));
+
+        config["exclude_dirs"] = json!(["raw/share"]);
+        save(&config);
+        let _held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(vault.0.join(raw))
+            .unwrap();
+        let excluded = request(evidence(5));
+        assert_eq!(content(&excluded)["verified"], false);
+        assert_eq!(content(&excluded)["reason"], "原文缺失");
+        assert_eq!(content(&excluded)["paragraph"], Value::Null);
+        assert_eq!(request(read(6, raw))["result"]["isError"], true);
+
+        config["wiki_roots"] = json!(["wiki"]);
+        save(&config);
+        assert_eq!(request(read(7, other))["result"]["isError"], true);
+        let renamed = "wiki/concepts/Renamd.md";
+        fs::rename(vault.0.join(quoted), vault.0.join(renamed)).unwrap();
+        assert_eq!(content(&request(search(8)))["hits"][0]["path"], renamed);
+        assert_eq!(request(read(9, quoted))["result"]["isError"], true);
+
+        fs::write(&config_path, "{ damaged").unwrap();
+        assert_eq!(request(search(10))["result"]["isError"], true);
+        assert_eq!(request(rpc(11, "ping", json!({})))["result"], json!({}));
+        save(&config);
+        assert_eq!(content(&request(read(12, renamed)))["path"], renamed);
+        assert_eq!(
+            fs::read_to_string(&config_path).unwrap(),
+            config.to_string()
+        );
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
+    });
 }

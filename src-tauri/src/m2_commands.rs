@@ -173,6 +173,10 @@ fn run_background_job(
     };
     if job.kind == "organize" {
         started_organizing(&job.note_id);
+        if !storage.vault_policy_current() || !storage.allows_model_source(&job.path) {
+            storage.fail_organize_job(&job.id, &job.note_id, "笔记目录当前不可发送给模型")?;
+            return Ok(Some((job.note_id, true)));
+        }
         if !can_send_capture
             && (storage.is_capture_path(&job.path)
                 || storage.is_in_capture_dir(physical_path(&job.path)))
@@ -211,6 +215,7 @@ fn run_background_job(
                             input.related.extend(
                                 hits.into_iter()
                                     .filter(|hit| own_uri.as_deref() != Some(hit.uri.as_str()))
+                                    .filter(|hit| storage.memory_uri_allowed(&hit.uri))
                                     .map(|hit| {
                                         json!({
                                             "kind": hit.kind,
@@ -223,6 +228,9 @@ fn run_background_job(
                                     }),
                             );
                         }
+                    }
+                    if !storage.vault_policy_current() || !storage.organize_input_allowed(&input) {
+                        return Err("整理资料的目录权限已变更".into());
                     }
                     crate::model::generate(
                         &url,
@@ -253,6 +261,9 @@ fn run_background_job(
         let markdown = storage.read_note_markdown(&job.path);
         let result = provider.and_then(|ov| {
             let markdown = markdown.as_ref().map_err(String::clone)?;
+            if !storage.vault_policy_current() || !storage.allows_model_source(&job.path) {
+                return Err("笔记目录当前不可同步".into());
+            }
             ov.upsert_daily_note(&relative_uri, markdown, &tags)
                 .map_err(|e| e.safe_message)
         });
@@ -260,6 +271,9 @@ fn run_background_job(
     } else {
         let result = provider.and_then(|ov| {
             let (title, markdown) = storage.memory_commit_input(&job)?;
+            if !storage.vault_policy_current() || !storage.allows_model_source(&job.path) {
+                return Err("笔记目录当前不可同步".into());
+            }
             ov.commit_note_memory(&title, &markdown, &tags)
                 .map_err(|e| e.safe_message)
         });
@@ -955,6 +969,19 @@ pub(crate) async fn send_chat_message(
             .await
             .unwrap_or_else(|_| Err(m2_err("chat", "OpenViking 检索中断".into()))),
     );
+    let prepared = with_workspace(window.clone(), session.clone(), move |storage| {
+        if !storage.vault_policy_current() {
+            return Err(AppError::from_message(
+                "VERSION_CONFLICT",
+                "chat",
+                true,
+                "目录角色已变更，请重新打开工作区后提问",
+            ));
+        }
+        prepared.refresh_scope(storage);
+        Ok(prepared)
+    })
+    .await?;
     let conv_id = prepared.conversation_id.clone();
     let stream_app = app.clone();
     let stream_conv_id = conv_id.clone();
@@ -994,7 +1021,14 @@ pub(crate) async fn read_memory_item(
     session: String,
     uri: String,
 ) -> CommandResult<MemoryItemDto> {
-    let provider = with_workspace(window, session, |storage| {
+    let requested = uri.clone();
+    let provider = with_workspace(window, session, move |storage| {
+        if !storage.memory_uri_allowed(&requested) {
+            return Err(AppError::invalid(
+                "memory_read",
+                "这条资料已超出当前工作区可读取范围",
+            ));
+        }
         enabled_memory_provider(storage)?
             .ok_or_else(|| AppError::invalid("memory_read", "请先在设置中启用 OpenViking"))
     })

@@ -17,7 +17,7 @@ use crate::dto::{
 use crate::platform::ForegroundWindow;
 use crate::settings;
 use crate::storage::wikra::organize::CaptureMode;
-use crate::storage::{SearchReader, Storage, StorageError, WorkspaceStorage, error};
+use crate::storage::{SearchReader, Storage, StorageError, WorkspaceStorage};
 use crate::workspace::{DEFAULT_CAPTURE_DIR, STANDARD_CAPTURE_DIR, STATE_DIR};
 
 const CAPTURE_DRAFT: &str = "quick-capture";
@@ -145,7 +145,7 @@ impl WorkspaceState {
         mut storage: Storage,
     ) -> Result<OpenedWorkspaceDto, StorageError> {
         let generation = self.generation + 1;
-        let view = workspace_view(&mut storage, generation.to_string(), root)?;
+        let view = workspace_view(&mut storage, generation.to_string(), root, true)?;
         if remember || capture_dir != storage.capture_dir() {
             settings::update(settings_file, |settings| {
                 settings.last_workspace_root = Some(root.to_owned());
@@ -195,9 +195,8 @@ impl WorkspaceState {
             .filter(|dir| !dir.trim().is_empty())
             .map(Path::new);
         let active = self.workspace(session)?;
-        let (raw_dir, capture_dir) = active
+        let (_, capture_dir) = active
             .with_storage(|storage| storage.set_workspace_dirs(Path::new(raw_dir), capture_dir))?;
-        active.update_dirs(raw_dir, capture_dir.clone());
         settings::update(settings_file, |settings| {
             settings.last_capture_dir = capture_dir;
         })?;
@@ -210,7 +209,8 @@ impl WorkspaceState {
             .as_mut()
             .ok_or_else(|| AppError::invalid("workspace", "请先在主窗口打开工作区"))?;
         storage.with_storage(|storage| {
-            workspace_view(storage, self.generation.to_string(), &self.root).map_err(AppError::from)
+            workspace_view(storage, self.generation.to_string(), &self.root, true)
+                .map_err(AppError::from)
         })
     }
 
@@ -220,18 +220,8 @@ impl WorkspaceState {
             .as_mut()
             .ok_or_else(|| AppError::invalid("workspace", "请先在主窗口打开工作区"))?;
         storage.with_storage(|storage| {
-            let pending = storage.committed_draft(CAPTURE_DRAFT)?;
-            let (revision, body) = storage.draft_state(CAPTURE_DRAFT)?;
-            Ok(OpenedWorkspaceDto {
-                session: self.generation.to_string(),
-                root: self.root.clone(),
-                raw_dir: storage.raw_dir().to_owned(),
-                capture_dir: storage.capture_dir().to_owned(),
-                draft: DraftDto { revision, body },
-                recovered: Vec::new(),
-                recovery_errors: Vec::new(),
-                pending_request_id: pending.map(|(request, ..)| request),
-            })
+            workspace_view(storage, self.generation.to_string(), &self.root, false)
+                .map_err(AppError::from)
         })
     }
 }
@@ -240,32 +230,47 @@ fn workspace_view(
     storage: &mut Storage,
     session: String,
     root: &str,
+    recover: bool,
 ) -> Result<OpenedWorkspaceDto, StorageError> {
     let mut recovered = Vec::new();
     let mut failures = Vec::new();
     let mut pending = None;
     if let Some((request_id, path)) = storage.committed_draft(CAPTURE_DRAFT)? {
-        match storage.clear_committed_draft(&request_id) {
-            Ok(_) => recovered.push(path),
-            Err(error) => {
-                failures.push(RecoveryErrorDto {
-                    request_id: request_id.clone(),
-                    message: error.safe_message.to_owned(),
-                });
-                pending = Some(request_id);
+        if recover {
+            match storage.clear_committed_draft(&request_id) {
+                Ok(_) => recovered.push(path),
+                Err(error) => {
+                    failures.push(RecoveryErrorDto {
+                        request_id: request_id.clone(),
+                        message: error.safe_message,
+                    });
+                    pending = Some(request_id);
+                }
             }
+        } else {
+            pending = Some(request_id);
         }
     }
     let (revision, body) = storage.draft_state(CAPTURE_DRAFT)?;
+    let loaded = storage.loaded_vault();
     Ok(OpenedWorkspaceDto {
         session,
         root: root.to_owned(),
-        raw_dir: storage.raw_dir().to_owned(),
-        capture_dir: storage.capture_dir().to_owned(),
+        raw_dir: storage.raw_dir(),
+        capture_dir: loaded.config.capture_dir,
         draft: DraftDto { revision, body },
         recovered,
         recovery_errors: failures,
         pending_request_id: pending,
+        config_status: loaded.status,
+        config_path: storage.workspace_files().relative_config_path(&loaded.path),
+        config_error: loaded
+            .status
+            .needs_repair()
+            .then(|| loaded.diagnostics.join("\n")),
+        wiki_roots: loaded.config.wiki_roots,
+        raw_dirs: loaded.config.raw_dirs,
+        new_page_dir: loaded.config.new_page_dir,
     })
 }
 
@@ -444,20 +449,8 @@ async fn open_selected_workspace(
             .map_err(|msg| AppError::from_message("WINDOW_BUSY", "workspace", true, msg))?;
         let settings_file = settings::settings_path(app)?;
         if standard_vault {
-            let storage = Storage::open(Path::new(&root), Path::new(&capture_dir), STATE_DIR)?;
-            storage
-                .workspace_files()
-                .initialize_standard_layout()
-                .map_err(|err| {
-                    error(
-                        "WRITE_FAILED",
-                        "workspace",
-                        None,
-                        true,
-                        "无法初始化标准知识库",
-                        err,
-                    )
-                })?;
+            let mut storage = Storage::open(Path::new(&root), Path::new(&capture_dir), STATE_DIR)?;
+            storage.init_standard_vault()?;
             Ok(state.activate_storage(&settings_file, &root, &capture_dir, true, storage)?)
         } else {
             Ok(state.activate(&settings_file, &root, &capture_dir, true)?)
@@ -1172,8 +1165,50 @@ mod tests {
 
         let opened = WorkspaceState::default().resume(&file).unwrap().unwrap();
         assert_eq!(opened.capture_dir, "notes");
-        assert!(workspace.0.join("notes").is_dir());
+        assert!(!workspace.0.join("notes").exists());
         assert_eq!(settings::read(&file).unwrap().last_capture_dir, "notes");
+    }
+
+    #[test]
+    fn resume_uses_each_vaults_config_even_with_another_vaults_capture_preference() {
+        let data = TestDir::new();
+        let file = data.0.join(settings::FILE_NAME);
+        let a = TestDir::new();
+        let b = TestDir::new();
+        for (vault, capture) in [(&a, "first/capture"), (&b, "second/capture")] {
+            fs::create_dir(vault.0.join(STATE_DIR)).unwrap();
+            fs::write(
+                vault.0.join(STATE_DIR).join("config.json"),
+                serde_json::json!({
+                    "version": 1, "capture_dir": capture
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let mut state = WorkspaceState::default();
+        for (vault, expected, stale) in [
+            (&a, "first/capture", "second/capture"),
+            (&b, "second/capture", "first/capture"),
+        ] {
+            fs::write(
+                &file,
+                serde_json::json!({
+                    "lastWorkspaceRoot": vault.0.to_str().unwrap(),
+                    "lastCaptureDir": stale
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let opened = state.resume(&file).unwrap().unwrap();
+            assert_eq!(opened.capture_dir, expected);
+            assert_eq!(
+                opened.config_status,
+                crate::vault_config::ConfigStatus::Configured
+            );
+            assert!(!vault.0.join(stale).exists());
+            assert_eq!(settings::read(&file).unwrap().last_capture_dir, expected);
+        }
     }
 
     #[test]
@@ -1199,8 +1234,9 @@ mod tests {
         assert_eq!(updated.session, session);
         assert_eq!(updated.raw_dir, "sources");
         assert_eq!(updated.capture_dir, "journal/daily");
-        assert!(workspace.0.join("sources").is_dir());
-        assert!(workspace.0.join("journal/daily").is_dir());
+        assert!(workspace.0.join(".wikra/config.json").is_file());
+        assert!(!workspace.0.join("sources").exists());
+        assert!(!workspace.0.join("journal/daily").exists());
         assert_eq!(
             settings::read(&file).unwrap().last_capture_dir,
             "journal/daily"

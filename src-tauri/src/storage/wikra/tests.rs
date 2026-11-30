@@ -11,11 +11,8 @@ use super::organize::{
 use super::*;
 
 pub(super) fn standard_vault(dir: &TestDir) -> Storage {
-    let storage = Storage::open(&dir.0, Path::new(STANDARD_CAPTURE_DIR), STATE_DIR).unwrap();
-    storage
-        .workspace_files()
-        .initialize_standard_layout()
-        .unwrap();
+    let mut storage = Storage::open(&dir.0, Path::new(STANDARD_CAPTURE_DIR), STATE_DIR).unwrap();
+    storage.init_standard_vault().unwrap();
     storage
 }
 
@@ -70,6 +67,7 @@ fn initializes_standard_vault_without_replacing_existing_schema() {
     }
     assert!(dir.0.join("raw/clips").is_dir());
     assert!(dir.0.join(".wikra/state.sqlite").is_file());
+    assert!(dir.0.join(".wikra/config.json").is_file());
 
     let fresh = TestDir::new();
     standard_vault(&fresh);
@@ -122,6 +120,17 @@ fn custom_raw_dir_persists_and_uses_existing_obsidian_files_in_place() {
     .unwrap();
 
     let mut storage = Storage::open(&dir.0, Path::new("daily"), STATE_DIR).unwrap();
+    assert_eq!(
+        storage.read_document_detail(page).unwrap().zone,
+        Zone::Human
+    );
+    assert!(
+        storage
+            .global_search("极光观测", 20)
+            .unwrap()
+            .iter()
+            .any(|hit| hit.target_path == page && hit.kind_label == "人工")
+    );
     let old_clip = storage
         .create_inbox_item(prepare_clip("极光观测旧收藏".into(), Some("旧收藏".into())).unwrap())
         .unwrap()
@@ -134,6 +143,11 @@ fn custom_raw_dir_persists_and_uses_existing_obsidian_files_in_place() {
         .unwrap();
     assert_eq!(updated_raw, raw_dir);
     assert_eq!(capture_dir, "daily");
+    let loaded = storage.loaded_vault();
+    let mut config = loaded.config;
+    config.wiki_roots = vec!["Topics".into()];
+    config.clips_dir = format!("{raw_dir}/clips");
+    storage.save_vault_config(&loaded.revision, config).unwrap();
     let clip = storage
         .create_inbox_item(prepare_clip("极光观测新收藏".into(), Some("新收藏".into())).unwrap())
         .unwrap()
@@ -147,6 +161,7 @@ fn custom_raw_dir_persists_and_uses_existing_obsidian_files_in_place() {
     drop(storage);
 
     let mut storage = Storage::open(&dir.0, Path::new("daily"), STATE_DIR).unwrap();
+    assert_eq!(storage.read_document_detail(page).unwrap().zone, Zone::Wiki);
     assert_eq!(storage.raw_dir(), raw_dir);
     let tree = storage.list_library_tree().unwrap();
     assert_eq!(tree.raw_dir, raw_dir);
@@ -947,7 +962,10 @@ fn graph_links_citations_gaps_dismissals_and_three_search_sources_are_real() {
     for source in ["wiki", "raw", "citation"] {
         assert!(hits.iter().any(|hit| hit.kind == source));
     }
-    assert!(!hits.iter().any(|hit| hit.target_path == "outside.md"));
+    assert!(
+        hits.iter()
+            .any(|hit| hit.target_path == "outside.md" && hit.kind_label == "人工")
+    );
     assert_eq!(storage.global_search("光", 1).unwrap().len(), 1);
     assert!(storage.global_search(" ", 50).unwrap().is_empty());
     let page = storage.read_document_detail(a).unwrap();

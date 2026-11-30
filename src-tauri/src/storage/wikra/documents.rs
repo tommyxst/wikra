@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use crate::dto::wikra::*;
+use crate::vault_config::in_dir;
 
 use super::markdown::{Footnote, Markdown, match_quote, paragraph_slices};
 use super::*;
@@ -18,8 +19,10 @@ pub(crate) struct Document {
     pub path: String,
     pub title: String,
     pub doc_type: String,
-    pub raw: bool,
+    pub zone: Zone,
+    pub is_meta: bool,
     clip: Option<Clip>,
+    captured_at: Option<String>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
     pub pending_conflict_ids: Vec<String>,
@@ -29,7 +32,11 @@ pub(crate) struct Document {
 
 impl Document {
     fn is_clip(&self) -> bool {
-        self.raw && self.doc_type == "clip"
+        self.raw() && self.doc_type == "clip"
+    }
+
+    pub(crate) fn raw(&self) -> bool {
+        self.zone == Zone::Raw
     }
 
     fn source_url(&self) -> Option<String> {
@@ -46,23 +53,16 @@ impl Document {
     }
 
     pub(crate) fn meta(&self) -> bool {
-        meta_path(&self.path)
+        self.is_meta
     }
 
     pub(crate) fn knowledge_page(&self) -> bool {
-        !self.raw && !self.meta() && in_directory(&self.path, "wiki")
+        self.zone == Zone::Wiki && !self.is_meta
     }
 }
 
-pub(crate) fn meta_path(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or_default();
-    ["index.md", "log.md", "SCHEMA.md", "SKILL.md"]
-        .iter()
-        .any(|meta| name.eq_ignore_ascii_case(meta))
-}
-
 pub(crate) struct Catalog {
-    raw_dir: String,
+    pub config: VaultConfig,
     pub docs: Vec<Document>,
     pub paths: HashMap<String, usize>,
     pub names: HashMap<String, Vec<usize>>,
@@ -86,16 +86,31 @@ impl LinkResolution {
 }
 
 impl Catalog {
+    pub(crate) fn schema(&self) -> Option<&Document> {
+        self.config
+            .schema_path
+            .as_deref()
+            .into_iter()
+            .chain(self.config.legacy_schema.then_some("wiki/SCHEMA.md"))
+            .find_map(|path| {
+                self.paths
+                    .get(&path.to_lowercase())
+                    .map(|&id| &self.docs[id])
+            })
+            .filter(|doc| !doc.raw())
+    }
+
     pub(crate) fn load(storage: &Storage) -> Result<Self, StorageError> {
         let files = storage.workspace_files();
+        let loaded = files.vault.read().unwrap();
+        let config = &loaded.config;
         let (entries, unreadable) = files
-            .markdown_entries()
+            .markdown_entries_filtered(config)
             .map_err(|err| source_error(STAGE, err))?;
         Self::load_from(
             &files,
             Some(&storage.connection),
-            storage.raw_dir(),
-            storage.capture_dir(),
+            config.clone(),
             entries,
             unreadable,
         )
@@ -104,12 +119,10 @@ impl Catalog {
     pub(crate) fn load_from(
         files: &WorkspaceFiles,
         conn: Option<&Connection>,
-        raw_dir: &str,
-        capture_dir: &str,
+        config: VaultConfig,
         mut entries: Vec<crate::workspace::MarkdownEntry>,
         mut unreadable: usize,
     ) -> Result<Self, StorageError> {
-        let clips_dir = format!("{raw_dir}/clips");
         let db = |err| database_error(STAGE, None, err);
         let mut captured = HashMap::new();
         let mut clips = HashMap::new();
@@ -184,7 +197,7 @@ impl Catalog {
         for entry in entries {
             let path = entry.relative_path;
             let Ok(body) = files
-                .read_markdown(&path)
+                .read_markdown_with(&path, &config)
                 .and_then(|bytes| String::from_utf8(bytes).map_err(io::Error::other))
             else {
                 unreadable += 1;
@@ -193,12 +206,13 @@ impl Catalog {
             let key = path.to_lowercase();
             let parsed = Markdown::parse(&body);
             let clip = clips.remove(&key);
-            let raw = in_directory(&path, raw_dir)
-                || in_directory(&path, capture_dir)
-                || captured.contains_key(&key)
-                || clip.is_some();
-            let doc_type = if raw {
-                if clip.is_some() || in_directory(&path, &clips_dir) {
+            let zone = if captured.contains_key(&key) || clip.is_some() {
+                Zone::Raw
+            } else {
+                config.classify(&path)
+            };
+            let doc_type = if zone == Zone::Raw {
+                if clip.is_some() || in_directory(&path, &config.clips_dir) {
                     "clip"
                 } else {
                     "note"
@@ -207,7 +221,7 @@ impl Catalog {
                 parsed
                     .value("type")
                     .or_else(|| parsed.value("doctype"))
-                    .unwrap_or_else(|| default_doc_type(&path))
+                    .unwrap_or_else(|| inferred_type(&config, &path).unwrap_or("page"))
             }
             .to_owned();
             let stem = file_stem(&path);
@@ -228,25 +242,12 @@ impl Catalog {
                 .or_else(|| parsed.value("updatedat"))
                 .map(str::to_owned)
                 .or(modified);
-            let created_at = clip
-                .as_ref()
-                .map(|clip| clip.saved_at.clone())
-                .or_else(|| captured.get(&key).cloned())
-                .or_else(|| {
-                    parsed
-                        .value("created")
-                        .or_else(|| parsed.value("createdat"))
-                        .map(str::to_owned)
-                })
-                .or_else(|| {
-                    timestamp
-                        .query_row(
-                            [entry.created_filetime / 10_000_000 - 11_644_473_600],
-                            |row| row.get(0),
-                        )
-                        .ok()
-                        .flatten()
-                });
+            let created_at = parsed
+                .value("created")
+                .or_else(|| parsed.value("createdat"))
+                .or_else(|| filename_date(&path))
+                .map(str::to_owned);
+            let captured_at = captured.remove(&key);
             let mut pending_conflict_ids = parsed.conflicts();
             for id in conflicts.remove(&key).into_iter().flatten() {
                 if !pending_conflict_ids.contains(&id) {
@@ -265,11 +266,13 @@ impl Catalog {
             }
             paths.insert(key, index);
             docs.push(Document {
+                is_meta: config.is_meta_path(&path),
                 path,
                 title,
                 doc_type,
-                raw,
+                zone,
                 clip,
+                captured_at,
                 created_at,
                 updated_at,
                 body,
@@ -278,7 +281,7 @@ impl Catalog {
             });
         }
         Ok(Self {
-            raw_dir: raw_dir.to_owned(),
+            config,
             docs,
             paths,
             names,
@@ -368,21 +371,26 @@ impl Catalog {
                 let root = (!target.starts_with('.'))
                     .then(|| join_reference("", target))
                     .flatten();
-                let root_first = target.starts_with("wiki/")
-                    || target
-                        .strip_prefix(self.raw_dir.as_str())
-                        .is_some_and(|suffix| suffix.starts_with('/'));
+                let root_first = root
+                    .as_deref()
+                    .is_some_and(|path| self.config.is_excluded(path))
+                    || self.config.wiki_root(target).is_some()
+                    || self
+                        .config
+                        .effective_raw_dirs()
+                        .any(|dir| in_directory(target, dir));
                 let options = if root_first {
                     [root, relative]
                 } else {
                     [relative, root]
                 };
-                if let Some(id) = options
-                    .into_iter()
-                    .flatten()
-                    .find_map(|key| self.paths.get(&key.to_lowercase()).copied())
-                {
-                    return Some(vec![id]);
+                for key in options.into_iter().flatten() {
+                    if self.config.is_excluded(&key) {
+                        return Some(Vec::new());
+                    }
+                    if let Some(&id) = self.paths.get(&key.to_lowercase()) {
+                        return Some(vec![id]);
+                    }
                 }
                 if !explicit || target.starts_with('.') {
                     return None;
@@ -406,7 +414,7 @@ impl Catalog {
             .as_deref()
             .and_then(|target| self.resolve_link(&doc.path, target).page())
             .map(|id| &self.docs[id])
-            .filter(|doc| doc.raw)
+            .filter(|doc| doc.raw())
             .map(|doc| doc.path.clone());
         DocCitationDto {
             id: format!("{}#{}", doc.path, note.ref_label),
@@ -433,13 +441,19 @@ impl Catalog {
             next: None,
             reason: None,
         };
+        if response.raw_path.is_empty() || self.config.is_excluded(&response.raw_path) {
+            response.reason = Some("原文缺失");
+            return response;
+        }
         let marker = note
             .target
             .as_deref()
             .and_then(|target| target.split_once(NOTE_ANCHOR))
             .map(|(_, marker)| marker);
         let raw = files
-            .markdown_file(&response.raw_path)
+            .markdown_file_with(&response.raw_path, &self.config, |zone| {
+                zone != Zone::Exclude
+            })
             .ok()
             .filter(|(key, _)| key.eq_ignore_ascii_case(&response.raw_path))
             .and_then(|(_, path)| fs::read_to_string(path).ok());
@@ -528,7 +542,7 @@ impl Catalog {
             .docs
             .iter()
             .enumerate()
-            .filter(|(_, doc)| !wiki_only || !doc.raw)
+            .filter(|(_, doc)| !wiki_only || doc.knowledge_page())
         {
             let mut seen = HashSet::new();
             for (to, _, _, snippet) in self.relations(doc) {
@@ -554,7 +568,7 @@ impl Storage {
             .docs
             .iter()
             .enumerate()
-            .filter(|(_, doc)| !doc.raw && !doc.meta())
+            .filter(|(_, doc)| !doc.raw() && !doc.meta())
             .map(|(id, doc)| {
                 let stem = file_stem(&doc.path);
                 let ambiguous_stem = catalog.stem_matches(stem) != [id];
@@ -649,7 +663,7 @@ impl Storage {
             .paths
             .get(&key.to_lowercase())
             .map(|&i| &catalog.docs[i])
-            .filter(|doc| !doc.raw)
+            .filter(|doc| doc.knowledge_page())
             .ok_or_else(|| invalid(STAGE, "找不到知识页"))?;
         let note = doc
             .parsed
@@ -663,10 +677,11 @@ impl Storage {
     pub(crate) fn list_library_tree(&self) -> Result<LibraryTreeDto, StorageError> {
         let catalog = Catalog::load(self)?;
         let incoming = catalog.incoming(true);
+        let config = catalog.config;
         let mut wiki_pages = Vec::new();
         let mut raw_files = Vec::new();
         for (doc, backlinks) in catalog.docs.into_iter().zip(incoming) {
-            if doc.raw {
+            if doc.raw() {
                 let is_clip = doc.is_clip();
                 raw_files.push(RawFileSummaryDto {
                     id: doc
@@ -678,7 +693,12 @@ impl Storage {
                     source_url: doc.source_url(),
                     path: doc.path,
                     title: doc.title,
-                    created_at: doc.created_at,
+                    created_at: doc
+                        .clip
+                        .as_ref()
+                        .map(|clip| clip.saved_at.clone())
+                        .or(doc.captured_at)
+                        .or(doc.created_at),
                     linked_page_paths: backlinks
                         .into_iter()
                         .map(|backlink| backlink.page_path)
@@ -686,6 +706,7 @@ impl Storage {
                 });
             } else {
                 wiki_pages.push(LibraryDocSummaryDto {
+                    zone: doc.zone,
                     title: doc.title,
                     folder: parent_dir(&doc.path).to_owned(),
                     path: doc.path,
@@ -702,7 +723,10 @@ impl Storage {
             }
         }
         Ok(LibraryTreeDto {
-            raw_dir: self.raw_dir().to_owned(),
+            raw_dir: self.raw_dir(),
+            wiki_roots: config.wiki_roots,
+            raw_dirs: config.raw_dirs,
+            human_dirs: config.human_dirs,
             wiki_pages,
             raw_files,
         })
@@ -730,12 +754,12 @@ impl Storage {
             .iter()
             .map(|note| catalog.citation(doc, note))
             .collect();
-        let linked_wiki_paths = if doc.raw {
+        let linked_wiki_paths = if doc.raw() {
             backlinks
                 .iter()
                 .filter(|backlink| {
                     let source = catalog.paths[&backlink.page_path.to_lowercase()];
-                    !catalog.docs[source].raw
+                    catalog.docs[source].knowledge_page()
                 })
                 .map(|backlink| backlink.page_path.clone())
                 .collect()
@@ -746,7 +770,8 @@ impl Storage {
         let doc = catalog.docs.swap_remove(index);
         let tasks = wiki::document_tasks(&doc.body);
         Ok(DocumentDetailDto {
-            kind: if doc.raw { "raw" } else { "wiki" },
+            kind: if doc.raw() { "raw" } else { "wiki" },
+            zone: doc.zone,
             path: doc.path,
             title: doc.title,
             content_hash: revision_hash(doc.body.as_bytes()),
@@ -792,11 +817,24 @@ impl Storage {
         expected_hash: &str,
         body: &str,
     ) -> Result<String, StorageError> {
+        let loaded = self.loaded_vault();
+        if loaded.config.classify(path) == Zone::Raw {
+            return Err(invalid(STAGE, "原件只能在相应的原文操作中更新"));
+        }
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| database_error(STAGE, None, err))?;
-        let edit = MarkdownEdit::load(&self.workspace.files, path, false, STAGE)?;
+        let edit = MarkdownEdit::load_in(
+            &self.workspace.files,
+            path,
+            false,
+            STAGE,
+            &loaded.config,
+            |zone| {
+                zone == Zone::Wiki || zone == Zone::Human && loaded.status != ConfigStatus::Sidecar
+            },
+        )?;
         if edit
             .before
             .as_ref()
@@ -816,15 +854,23 @@ impl Storage {
         if insight.trim().is_empty() {
             return Err(invalid(STAGE, "请先填写你的理解"));
         }
+        let loaded = self.loaded_vault();
+        if loaded.config.classify(path) != Zone::Wiki || loaded.config.is_meta_path(path) {
+            return Err(invalid(STAGE, "请选择一篇知识页保存理解"));
+        }
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| database_error(STAGE, None, err))?;
-        let edit = MarkdownEdit::load(&self.workspace.files, path, false, STAGE)?;
-        if in_directory(&edit.key, &self.workspace.raw_dir)
-            || in_directory(&edit.key, &self.workspace.capture_dir)
-            || is_capture(&tx, &edit.key)
-        {
+        let edit = MarkdownEdit::load_in(
+            &self.workspace.files,
+            path,
+            false,
+            STAGE,
+            &loaded.config,
+            |zone| zone == Zone::Wiki,
+        )?;
+        if loaded.config.is_meta_path(&edit.key) || is_capture(&tx, &edit.key) {
             return Err(invalid(STAGE, "请选择一篇知识页保存理解"));
         }
         ensure_editable(&tx, &edit.key, STAGE)?;
@@ -859,16 +905,16 @@ impl Storage {
                 let target = &catalog.docs[to];
                 if from == to
                     || !included(target)
-                    || doc.raw && target.raw
+                    || doc.raw() && target.raw()
                     || !seen_edges.insert((from, to, kind, label, snippet))
                 {
                     continue;
                 }
                 degree[from] += 1;
                 degree[to] += 1;
-                if !doc.raw && !doc.meta() {
+                if doc.knowledge_page() {
                     incoming[to].insert(from);
-                    if kind == "citation" && target.raw && !snippet.is_empty() {
+                    if kind == "citation" && target.raw() && !snippet.is_empty() {
                         evidence.entry((to, snippet)).or_default().insert(from);
                     }
                 }
@@ -884,7 +930,7 @@ impl Storage {
                     snippet: snippet.to_owned(),
                 });
             }
-            if doc.raw || doc.meta() {
+            if !doc.knowledge_page() {
                 continue;
             }
             for link in &doc.parsed.links {
@@ -940,14 +986,14 @@ impl Storage {
             .docs
             .iter()
             .enumerate()
-            .filter(|(id, doc)| included(doc) && (!doc.raw || degree[*id] > 0))
+            .filter(|(id, doc)| included(doc) && (!doc.raw() || degree[*id] > 0))
             .map(|(id, doc)| GraphNodeDto {
                 id: doc.path.clone(),
                 title: doc.title.clone(),
                 doc_type: doc.doc_type.clone(),
                 degree: degree[id],
-                is_hub: !doc.raw && incoming[id].len() >= 3,
-                is_orphan: !doc.raw && !doc.meta() && degree[id] == 0,
+                is_hub: doc.knowledge_page() && incoming[id].len() >= 3,
+                is_orphan: doc.knowledge_page() && degree[id] == 0,
             })
             .collect();
         Ok(KnowledgeGraphDto { nodes, edges, gaps })
@@ -963,24 +1009,13 @@ impl Storage {
             return Ok(Vec::new());
         }
         let catalog = Catalog::load(self)?;
-        let has_wiki_dir = catalog
-            .docs
-            .iter()
-            .any(|doc| !doc.raw && in_directory(&doc.path, "wiki"));
         let mut matches = Vec::new();
         for doc in &catalog.docs {
-            let (kind, kind_label) = if !doc.raw
-                && (in_directory(&doc.path, "wiki") || (!has_wiki_dir && !doc.meta()))
-            {
-                ("wiki", "知识页")
-            } else if doc.raw
-                && (in_directory(&doc.path, self.raw_dir())
-                    || in_directory(&doc.path, self.capture_dir())
-                    || doc.clip.is_some())
-            {
-                ("raw", raw_label(doc.is_clip()))
-            } else {
-                continue;
+            let (kind, kind_label) = match doc.zone {
+                Zone::Wiki => ("wiki", "知识页"),
+                Zone::Human if !doc.meta() => ("wiki", "人工"),
+                Zone::Raw => ("raw", raw_label(doc.is_clip())),
+                _ => continue,
             };
             let title_match = doc.title.to_lowercase().contains(&query);
             let excerpt = find_excerpt(&doc.body, &query);
@@ -997,7 +1032,7 @@ impl Storage {
                     },
                 ));
             }
-            if kind == "wiki" {
+            if doc.knowledge_page() {
                 for note in &doc.parsed.footnotes {
                     if let Some(excerpt) = find_excerpt(&note.quote, &query).or_else(|| {
                         note.label
@@ -1030,9 +1065,7 @@ impl Storage {
 }
 
 pub(crate) fn in_directory(path: &str, dir: &str) -> bool {
-    path.get(..dir.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(dir))
-        && (path.len() == dir.len() || path.as_bytes().get(dir.len()) == Some(&b'/'))
+    in_dir(path, dir)
 }
 
 pub(crate) fn parent_dir(path: &str) -> &str {
@@ -1082,18 +1115,40 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8(result).unwrap_or_else(|_| value.to_owned())
 }
 
-fn default_doc_type(path: &str) -> &'static str {
-    for (dir, kind) in [
-        ("wiki/decisions", "decision"),
-        ("wiki/concepts", "concept"),
-        ("wiki/syntheses", "synthesis"),
-        ("wiki/entities", "entity"),
-    ] {
-        if in_directory(path, dir) {
-            return kind;
-        }
+pub(super) fn inferred_type(config: &VaultConfig, path: &str) -> Option<&'static str> {
+    let mut mappings = config
+        .type_dirs
+        .iter()
+        .filter(|(_, dir)| in_directory(path, dir));
+    let (kind, _) = mappings.next()?;
+    mappings.next().is_none().then_some(kind)
+}
+
+pub(super) fn filename_date(path: &str) -> Option<&str> {
+    let stem = file_stem(path);
+    let date = stem.get(..10)?;
+    let digits = |range: std::ops::Range<usize>| {
+        let part = date.get(range)?;
+        part.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| part.parse::<u32>().ok())
+            .flatten()
+    };
+    if date.as_bytes()[4] != b'-'
+        || date.as_bytes()[7] != b'-'
+        || stem.as_bytes().get(10).is_some_and(u8::is_ascii_digit)
+    {
+        return None;
     }
-    "page"
+    let (year, month, day) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => return None,
+    };
+    (year > 0 && (1..=max_day).contains(&day)).then_some(date)
 }
 
 pub(crate) fn type_label(doc_type: &str) -> &'static str {

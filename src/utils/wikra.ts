@@ -1,4 +1,4 @@
-import type { DocWidthMode, ThemeName } from '../m2'
+import type { DocWidthMode, ThemeName, VaultConfigStatus, VaultZone } from '../m2'
 
 export function isLoopbackUrl(url: string): boolean {
   return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/|$)/i.test(url.trim())
@@ -31,6 +31,8 @@ export function opKindLabel(op: string): string {
       return '补双链'
     case 'set_frontmatter_key':
       return '补别名'
+    case 'fill_frontmatter':
+      return '补元信息'
     default:
       return '更新'
   }
@@ -224,8 +226,132 @@ export function parseWikiBodyForView(rawBody: string): ParsedWikiBody {
   }
 }
 
-export function slugifyMarkdownPath(input: string): string {
-  const trimmed = input.trim().replaceAll('\\', '/').replace(/^\/+/, '')
+export const SYSTEM_EXCLUDE_DIRS = ['.wikra', '.flash-marking-down', '.git', '.obsidian', '.trash'] as const
+export const DEFAULT_CONFIG_EXCLUDES = ['.git', '.obsidian', '.trash'] as const
+
+const WIN_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i
+
+export function normalizeVaultRelPath(input: string): string {
+  const cleaned = String(input || '')
+    .trim()
+    .replaceAll('\\', '/')
+    .replace(/^\.\/+/, '')
+    .replace(/^\/+/, '')
+    .replace(/\/{2,}/g, '/')
+    .replace(/\/+$/, '')
+  return cleaned === '.' ? '' : cleaned
+}
+
+export function validateVaultRelPath(input: string): string | null {
+  const raw = String(input || '').trim()
+  if (!raw) return null
+  if (/^[a-zA-Z]:/.test(raw) || raw.startsWith('\\\\') || raw.startsWith('//') || raw.startsWith('/')) {
+    return '请填写知识库内的相对路径，不要使用盘符或绝对路径'
+  }
+  const normalized = raw.replaceAll('\\', '/')
+  if (normalized.includes(':')) {
+    return '路径中包含不支持的字符（:）'
+  }
+  const segments = normalized.split('/').filter((s) => s.length > 0 && s !== '.')
+  for (const seg of segments) {
+    if (seg === '..') {
+      return '相对路径不能包含上级目录跳转（..）'
+    }
+    const lower = seg.toLowerCase()
+    if (lower === '.wikra' || lower === '.flash-marking-down') {
+      return '不能指向工作台内部状态目录'
+    }
+    if (WIN_RESERVED_DEVICE_RE.test(seg)) {
+      return `路径段「${seg}」为系统保留名称，请换用其他目录名`
+    }
+  }
+  return null
+}
+
+export function matchesVaultPrefix(targetPath: string, dirPath: string): boolean {
+  const t = normalizeVaultRelPath(targetPath).toLowerCase()
+  const d = normalizeVaultRelPath(dirPath).toLowerCase()
+  if (!t || !d) return false
+  return t === d || t.startsWith(`${d}/`)
+}
+
+export interface VaultZoneRules {
+  excludeDirs: string[]
+  rawDirs: string[]
+  wikiRoots: string[]
+  humanDirs: string[]
+}
+
+/**
+ * Unified 4-zone classifier strictly implementing:
+ * Exclude > Raw > LPM(Wiki, Human) > Human
+ * Case-insensitive full-segment prefix matching; equal-length tie conservatively chooses Human.
+ */
+export function resolveVaultZone(targetPath: string, rules: VaultZoneRules): VaultZone | null {
+  const t = normalizeVaultRelPath(targetPath)
+  if (!t) return null
+
+  for (const sysDir of SYSTEM_EXCLUDE_DIRS) {
+    if (matchesVaultPrefix(t, sysDir)) return 'exclude'
+  }
+  for (const ex of rules.excludeDirs) {
+    if (matchesVaultPrefix(t, ex)) return 'exclude'
+  }
+  for (const raw of rules.rawDirs) {
+    if (matchesVaultPrefix(t, raw)) return 'raw'
+  }
+
+  let bestLen = -1
+  let bestZone: VaultZone = 'human'
+  for (const w of rules.wikiRoots) {
+    const nw = normalizeVaultRelPath(w)
+    if (nw && matchesVaultPrefix(t, nw) && nw.length > bestLen) {
+      bestLen = nw.length
+      bestZone = 'wiki'
+    }
+  }
+  for (const h of rules.humanDirs) {
+    const nh = normalizeVaultRelPath(h)
+    if (nh && matchesVaultPrefix(t, nh) && nh.length >= bestLen) {
+      bestLen = nh.length
+      bestZone = 'human'
+    }
+  }
+  return bestZone
+}
+
+export function localIsoDate(date = new Date()): string {
+  const y = date.getFullYear()
+  const m = String(date.getMonth() + 1).padStart(2, '0')
+  const d = String(date.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+export interface NewPagePathOptions {
+  newPageDir?: string | null
+  conceptDir?: string | null
+  wikiRoots?: string[]
+  configStatus?: VaultConfigStatus
+}
+
+export function resolveDefaultNewPageDir(options?: NewPagePathOptions): string {
+  if (!options) return 'wiki/concepts'
+  const conceptDir = normalizeVaultRelPath(options.conceptDir || '')
+  if (conceptDir) return conceptDir
+  const newPageDir = normalizeVaultRelPath(options.newPageDir || '')
+  if (newPageDir) return newPageDir
+  const roots = (options.wikiRoots || []).map(normalizeVaultRelPath).filter(Boolean)
+  if (options.configStatus === 'standard_default' && roots.includes('wiki')) {
+    return 'wiki/concepts'
+  }
+  if (roots.length > 0) {
+    return roots[0] === 'wiki' && !options.configStatus ? 'wiki/concepts' : roots[0]
+  }
+  return ''
+}
+
+export function slugifyMarkdownPath(input: string, options?: NewPagePathOptions): string {
+  const trimmed = input.trim().replaceAll('\\', '/').replace(/^\.\/+/, '').replace(/^\/+/, '')
   if (!trimmed) return ''
   if (trimmed.includes('/')) {
     const segments = trimmed
@@ -237,5 +363,7 @@ export function slugifyMarkdownPath(input: string): string {
     return /\.md$/i.test(joined) ? joined : `${joined}.md`
   }
   const safe = trimmed.replace(/[<>:"|?*]/g, '-').replace(/\s+/g, '-')
-  return /\.md$/i.test(safe) ? `wiki/concepts/${safe}` : `wiki/concepts/${safe}.md`
+  const fileName = /\.md$/i.test(safe) ? safe : `${safe}.md`
+  const baseDir = resolveDefaultNewPageDir(options)
+  return baseDir ? `${baseDir}/${fileName}` : fileName
 }

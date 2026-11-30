@@ -15,7 +15,7 @@ import type {
   RawFileSummary,
   TeachbackTurn,
 } from '../../m2'
-import { shortDate } from '../../utils/wikra'
+import { matchesVaultPrefix, normalizeVaultRelPath, shortDate } from '../../utils/wikra'
 
 const props = defineProps<{
   session: string
@@ -25,6 +25,7 @@ const props = defineProps<{
   activeInbox: InboxItemDetail | null
   wikiTitleMap: Record<string, string>
   rawDir: string
+  rawDirs?: string[]
   rawFiles: RawFileSummary[]
   changesets: ChangesetItem[]
   chatMode: 'query' | 'review'
@@ -50,6 +51,8 @@ const emit = defineEmits<{
 
 const inGraph = computed(() => props.mode === 'graph')
 const infoLabel = computed(() => (props.mode === 'inbox' ? '导读与重点' : '文档信息'))
+const isHumanDoc = computed(() => props.activeDoc?.zone === 'human')
+const isWikiDoc = computed(() => props.activeDoc?.zone === 'wiki')
 
 const pageHistory = computed(() => {
   if (!props.activeDoc) return []
@@ -116,7 +119,7 @@ async function sendMessage(overrideText?: string) {
   chatError.value = null
 
   let prompt = raw
-  if (!overrideText && props.activeDoc) {
+  if (!overrideText && props.activeDoc && props.activeDoc.zone !== 'human') {
     const scopeHint = includeOneHop.value
       ? `（请结合《${props.activeDoc.title}》及其关联知识页回答）`
       : `（当前阅读：《${props.activeDoc.title}》）`
@@ -170,18 +173,16 @@ async function copyAnswer(content: string) {
   }
 }
 
-function normalizeRelPath(path: string): string {
-  return path.trim().replaceAll('\\', '/').replace(/^\.\/+/, '').replace(/^\/+/, '').replace(/\/+$/, '')
-}
-
 function isRawCitationPath(path: string): boolean {
-  const norm = normalizeRelPath(path).toLowerCase()
+  const norm = normalizeVaultRelPath(path).toLowerCase()
   if (!norm) return false
-  if (props.rawFiles.some((r) => normalizeRelPath(r.path).toLowerCase() === norm)) {
+  if (props.rawFiles.some((r) => normalizeVaultRelPath(r.path).toLowerCase() === norm)) {
     return true
   }
-  const rawPrefix = normalizeRelPath(props.rawDir || 'raw').toLowerCase()
-  return Boolean(rawPrefix && (norm === rawPrefix || norm.startsWith(`${rawPrefix}/`)))
+  const candidates = (props.rawDirs && props.rawDirs.length > 0)
+    ? props.rawDirs
+    : [props.rawDir || 'raw']
+  return candidates.some((dir) => matchesVaultPrefix(norm, dir))
 }
 
 function handleChatCitation(citation: CitationItem) {
@@ -412,10 +413,23 @@ watch(
         <p v-else class="hint">选择一份原始文件查看关联知识页。</p>
       </div>
 
-      <!-- Wiki Page Info -->
+      <!-- Wiki / Human Page Info -->
       <div v-else class="right-scroll">
         <template v-if="activeDoc">
-          <div class="context-section">
+          <div v-if="isHumanDoc" class="context-section">
+            <div class="row-between">
+              <span class="kicker">目录角色</span>
+              <span class="pill">人工保留文档</span>
+            </div>
+            <p class="hint">
+              仅本地浏览与手动编辑，不参与 AI 自动整理、知识库体检或外部 Agent 只读共享。
+            </p>
+            <div class="mono hint" style="font-size:11px;word-break:break-all;">
+              {{ activeDoc.path }}
+            </div>
+          </div>
+
+          <div v-if="!isHumanDoc || activeDoc.citations.length > 0" class="context-section">
             <div class="kicker">来源原文（{{ activeDoc.citations.length }}）</div>
             <div
               v-for="c in activeDoc.citations"
@@ -583,7 +597,7 @@ watch(
             <span class="kicker">问答范围</span>
             <div style="display:flex;gap:4px;">
               <button
-                v-if="activeDoc && activeDoc.kind === 'wiki'"
+                v-if="activeDoc && isWikiDoc"
                 type="button"
                 class="btn quiet xs"
                 @click="emit('startTeachback', activeDoc.path)"
@@ -593,15 +607,20 @@ watch(
           </div>
 
           <div v-if="activeDoc" class="chat-scope-bar">
-            <span class="scope-chip">当前页：{{ activeDoc.title.slice(0, 12) }}</span>
-            <button
-              type="button"
-              class="scope-chip"
-              :class="{ add: !includeOneHop }"
-              @click="includeOneHop = !includeOneHop"
-            >
-              {{ includeOneHop ? '已含关联笔记 ×' : '+ 加入关联笔记' }}
-            </button>
+            <template v-if="isHumanDoc">
+              <span class="pill">当前浏览人工文档 · 问答仅检索知识页与原文</span>
+            </template>
+            <template v-else>
+              <span class="scope-chip">当前页：{{ activeDoc.title.slice(0, 12) }}</span>
+              <button
+                type="button"
+                class="scope-chip"
+                :class="{ add: !includeOneHop }"
+                @click="includeOneHop = !includeOneHop"
+              >
+                {{ includeOneHop ? '已含关联笔记 ×' : '+ 加入关联笔记' }}
+              </button>
+            </template>
           </div>
 
           <ErrorNotice v-if="chatError" :error="chatError" />

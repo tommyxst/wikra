@@ -139,7 +139,7 @@ impl Storage {
              FROM capture_buffer_queue q JOIN notes n ON n.id = q.note_id ORDER BY q.rowid",
             )
             .map_err(db)?;
-        statement
+        let items: Vec<BufferQueueItemDto> = statement
             .query_map([], |row| {
                 let note_id: String = row.get(0)?;
                 Ok(BufferQueueItemDto {
@@ -153,23 +153,48 @@ impl Storage {
             })
             .map_err(db)?
             .collect::<Result<_, _>>()
-            .map_err(db)
+            .map_err(db)?;
+        Ok(items
+            .into_iter()
+            .filter(|item| self.path_is_visible(&item.path))
+            .collect())
     }
 
-    pub(crate) fn due_buffer_items(&self) -> Result<Vec<String>, StorageError> {
-        let mut statement = self.connection.prepare(
-            "SELECT note_id FROM capture_buffer_queue WHERE due_at <= ?1 ORDER BY due_at, rowid",
-        ).map_err(db)?;
-        statement
-            .query_map([now_ms(&self.connection)?], |row| row.get(0))
-            .map_err(db)?
-            .collect::<Result<_, _>>()
-            .map_err(db)
+    pub(crate) fn due_buffer_items(&mut self) -> Result<Vec<String>, StorageError> {
+        let (allowed, blocked): (Vec<_>, Vec<_>) = {
+            let mut statement = self.connection.prepare(
+                "SELECT q.note_id, n.relative_path FROM capture_buffer_queue q JOIN notes n ON n.id = q.note_id
+                 WHERE q.due_at <= ?1 ORDER BY q.due_at, q.rowid",
+            ).map_err(db)?;
+            let rows: Vec<_> = statement
+                .query_map([now_ms(&self.connection)?], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(db)?
+                .collect::<Result<_, _>>()
+                .map_err(db)?;
+            rows.into_iter()
+                .partition(|(_, path)| self.workspace.allows_model_source(path))
+        };
+        if !blocked.is_empty() {
+            let blocked: Vec<_> = blocked.into_iter().map(|(id, _)| id).collect();
+            self.pause_buffer_items(&blocked)?;
+        }
+        Ok(allowed.into_iter().map(|(id, _)| id).collect())
     }
 
     pub(crate) fn prepare_buffer_batch(&self, ids: &[String]) -> Result<BufferBatch, StorageError> {
         let mut sources = Vec::with_capacity(ids.len());
         for id in ids {
+            let path: String = self
+                .connection
+                .query_row("SELECT relative_path FROM notes WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .map_err(db)?;
+            if !self.workspace.allows_model_source(&path) {
+                return Err(invalid(STAGE, "队列中有笔记已超出可整理范围"));
+            }
             let note = self.get_note_detail(id)?;
             sources.push(Source {
                 title: note.title,
@@ -218,6 +243,14 @@ impl BufferBatch {
             if !statement
                 .query_row([id], |row| row.get::<_, bool>(0))
                 .map_err(db)?
+            {
+                return Err(changed());
+            }
+            let loaded = files.vault.read().unwrap().clone();
+            if loaded.status.needs_repair()
+                || !files.path_allows(physical_path(&source.path), &loaded.config, |zone| {
+                    matches!(zone, Zone::Raw | Zone::Wiki)
+                })
             {
                 return Err(changed());
             }

@@ -6,6 +6,7 @@ const MATERIAL_LIMIT: usize = 12_000;
 const INDEX_LIMIT: usize = 12;
 
 pub(crate) struct CompileContext {
+    workspace: WorkspaceStorage,
     pub(in crate::storage::wikra) catalog: Catalog,
     pub(in crate::storage::wikra) candidates: Vec<usize>,
     pub(in crate::storage::wikra) source_count: usize,
@@ -13,11 +14,59 @@ pub(crate) struct CompileContext {
     pub(in crate::storage::wikra) input: serde_json::Value,
 }
 
+impl CompileContext {
+    pub(super) fn check_scope(&self, sources: &[Source]) -> Result<(), AppError> {
+        let loaded = self.workspace.loaded_vault();
+        if loaded.status.needs_repair()
+            || loaded.config != self.catalog.config
+            || !self
+                .workspace
+                .with_storage(|storage| Ok::<_, StorageError>(storage.vault_policy_current()))?
+            || sources
+                .iter()
+                .take(self.source_count)
+                .any(|source| !self.workspace.allows_model_source(&source.path))
+            || self.candidates.iter().any(|&id| {
+                !self
+                    .workspace
+                    .allows_model_source(&self.catalog.docs[id].path)
+            })
+            || self.catalog.schema().is_some_and(|schema| {
+                !self
+                    .workspace
+                    .files
+                    .path_allows(&schema.path, &loaded.config, |zone| {
+                        matches!(zone, Zone::Human | Zone::Wiki)
+                    })
+            })
+        {
+            return Err(AppError::from(conflict(
+                STAGE,
+                "整理材料或目录角色已变更，请重新整理",
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl Storage {
     pub(crate) fn prepare_compilation(
         &mut self,
         sources: &[Source],
     ) -> Result<CompileContext, StorageError> {
+        let loaded = self.loaded_vault();
+        if loaded.status.needs_repair()
+            || loaded.config.wiki_roots.is_empty()
+            || !self.vault_policy_current()
+        {
+            return Err(invalid(STAGE, "请先配置可整理的知识目录"));
+        }
+        if sources
+            .iter()
+            .any(|source| !self.workspace.allows_model_source(&source.path))
+        {
+            return Err(invalid(STAGE, "整理材料已超出当前工作区范围"));
+        }
         let mut length = 0;
         let source_count = sources
             .iter()
@@ -70,12 +119,8 @@ impl Storage {
             .collect::<Vec<_>>()
             .join("\n");
         let schema = catalog
-            .paths
-            .get("schema.md")
-            .or_else(|| catalog.paths.get("wiki/schema.md"))
-            .map_or_else(String::new, |&id| {
-                schema_slice(&catalog.docs[id], &catalog, &candidates)
-            });
+            .schema()
+            .map_or_else(String::new, |doc| schema_slice(doc, &catalog, &candidates));
         let sources: Vec<_> = sources.iter().enumerate().map(|(index, source)| {
             json!({"id": format!("s{}", index + 1), "title": tidy(&source.title, 120), "text": source.text})
         }).collect();
@@ -102,7 +147,7 @@ impl Storage {
                 && !ambiguous_link
                 && candidates.iter().all(|&id| {
                     let doc = &catalog.docs[id];
-                    !review_page(doc)
+                    !review_page(&catalog.config, doc)
                         && unique_name(&catalog, &doc.title, id)
                         && unique_name(&catalog, file_stem(&doc.path), id)
                         && doc
@@ -112,6 +157,7 @@ impl Storage {
                             .all(|alias| unique_name(&catalog, alias, id))
                 }));
         Ok(CompileContext {
+            workspace: self.workspace_handle(),
             catalog,
             candidates,
             source_count,
@@ -144,9 +190,9 @@ pub(super) fn heading_refs(doc: &Document) -> Vec<serde_json::Value> {
         .collect()
 }
 
-pub(super) fn review_page(doc: &Document) -> bool {
+pub(super) fn review_page(config: &VaultConfig, doc: &Document) -> bool {
     doc.doc_type.eq_ignore_ascii_case("decision")
-        || in_directory(&doc.path, "wiki/decisions")
+        || config.is_decision_path(&doc.path)
         || doc.parsed.core()
 }
 

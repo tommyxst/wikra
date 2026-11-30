@@ -195,9 +195,26 @@ impl Storage {
     }
 
     pub(crate) fn read_note_markdown(&self, locator: &str) -> Result<String, String> {
+        if !self.allows_model_source(locator) {
+            return Err("笔记目录当前不可发送给模型或记忆服务".into());
+        }
         let bytes = read_source_bytes(&self.workspace.files, locator)
             .map_err(|_| "找不到笔记原文".to_owned())?;
         String::from_utf8(bytes).map_err(|_| "笔记正文不是有效的 UTF-8 Markdown".to_owned())
+    }
+
+    pub(crate) fn memory_uri_allowed(&self, uri: &str) -> bool {
+        let Ok(mut query) = self
+            .connection
+            .prepare("SELECT DISTINCT relative_path FROM notes WHERE ov_resource_uri = ?1")
+        else {
+            return false;
+        };
+        query
+            .query_map([uri], |row| row.get::<_, String>(0))
+            .is_ok_and(|mut paths| {
+                paths.all(|path| path.is_ok_and(|path| self.allows_model_source(&path)))
+            })
     }
 
     pub(crate) fn memory_commit_input(

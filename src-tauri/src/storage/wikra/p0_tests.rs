@@ -649,11 +649,16 @@ fn structure_lint_fixes_real_issues_and_ignores_comments_and_code() {
 [^missing]: [source](<raw/missing.md>) —— “人工短引”\r\n[^mismatch]: [source](<raw/source.md>) —— “原文不存在的字”\r\n";
     fs::write(dir.0.join("raw/source.md"), "短引正本").unwrap();
     wiki_page(&mut storage, path, body);
+    let today: String = storage
+        .connection
+        .query_row("SELECT date('now')", [], |row| row.get(0))
+        .unwrap();
     wiki_page(
         &mut storage,
         "wiki/concepts/Operations.md",
-        "# Operations\n",
+        &format!("---\ncreated: {today}\n---\n# Operations\n"),
     );
+    wiki_page(&mut storage, "wiki/concepts/Undated.md", "# Undated\n");
     wiki_page(
         &mut storage,
         "wiki/concepts/A.md",
@@ -714,6 +719,12 @@ fn structure_lint_fixes_real_issues_and_ignores_comments_and_code() {
             .count(),
         1
     );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|finding| finding.rule == "orphan" && finding.page_title == "Undated")
+    );
     let id = report
         .findings
         .iter()
@@ -771,11 +782,18 @@ fn completion_uses_shortest_unique_path_and_resolves_headings_and_blocks() {
         "---\nstatus: active\naliases: [另名]\nsupersedes: [Old]\n---\n# 正式名称\n\n###### Sixth Heading\n\n内容 ^anchor",
     );
     wiki_page(&mut storage, "wiki/b/Name.md", "# 第二篇\n");
-    wiki_page(&mut storage, "wiki/SKILL.md", "# Meta\n\n[[第二篇]]");
+    wiki_page(&mut storage, "SKILL.md", "# Meta\n\n[[第二篇]]");
+    wiki_page(&mut storage, "wiki/SKILL.md", "# 普通知识页\n");
     let candidates = storage.list_wikilink_candidates().unwrap();
-    assert_eq!(candidates.len(), 2);
-    assert_eq!(candidates[0].link_text, "[[a/Name|正式名称]]");
-    assert!(candidates[0].ambiguous_stem);
+    assert_eq!(candidates.len(), 3);
+    assert!(candidates.iter().any(|page| page.path == "wiki/SKILL.md"));
+    assert!(!candidates.iter().any(|page| page.path == "SKILL.md"));
+    let named = candidates
+        .iter()
+        .find(|page| page.path == "wiki/a/Name.md")
+        .unwrap();
+    assert_eq!(named.link_text, "[[a/Name|正式名称]]");
+    assert!(named.ambiguous_stem);
     assert_eq!(
         storage.resolve_wikilink("", "Name").unwrap().status,
         "ambiguous"
@@ -827,7 +845,7 @@ fn completion_uses_shortest_unique_path_and_resolves_headings_and_blocks() {
 #[test]
 fn exports_skill_once_preserving_bom_crlf_and_validates_allowed_raw_folders() {
     let dir = TestDir::new();
-    let storage = standard_vault(&dir);
+    let mut storage = standard_vault(&dir);
     fs::create_dir(dir.0.join("raw/notes/shared")).unwrap();
     fs::write(dir.0.join("raw/notes/shared/demo.md"), "允许目录").unwrap();
     let original = "\u{feff}---\r\ncustom: 1 # 保留\r\n---\r\n# 用户手记\r\n";

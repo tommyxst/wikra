@@ -309,4 +309,23 @@ mod tests {
             std::io::ErrorKind::WouldBlock
         );
     }
+
+    #[test]
+    fn an_excluded_due_capture_is_paused_without_blocking_the_other_batch() {
+        let dir = TestDir::new();
+        let mut storage = Storage::open(&dir.0, Path::new("private"), STATE_DIR).unwrap();
+        let denied = storage
+            .save_record_with_buffer("denied", "draft", 1, "只在本地保留", Some(CaptureMode::Now))
+            .unwrap();
+        storage.init_standard_vault().unwrap();
+        let allowed = storage
+            .save_record_with_buffer("allowed", "draft", 2, "可整理", Some(CaptureMode::Now))
+            .unwrap();
+        let loaded = storage.loaded_vault();
+        let mut config = loaded.config;
+        config.exclude_dirs.push("private".into());
+        storage.save_vault_config(&loaded.revision, config).unwrap();
+        assert_eq!(storage.due_buffer_items().unwrap(), [allowed.record_id]);
+        assert!(storage.prepare_buffer_batch(&[denied.record_id]).is_err());
+    }
 }

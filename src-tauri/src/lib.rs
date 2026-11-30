@@ -19,6 +19,8 @@ mod settings;
 #[cfg(windows)]
 pub mod storage;
 #[cfg(windows)]
+mod vault_config;
+#[cfg(windows)]
 mod wikra_commands;
 #[cfg(windows)]
 mod workspace;
@@ -101,6 +103,11 @@ pub fn run() {
             m2_commands::read_memory_item,
             settings::get_app_settings,
             settings::save_app_settings,
+            wikra_commands::get_vault_config,
+            wikra_commands::scan_vault_mapping,
+            wikra_commands::save_vault_config,
+            wikra_commands::preview_vault_metadata,
+            wikra_commands::apply_vault_metadata,
             wikra_commands::list_library_tree,
             wikra_commands::read_document_detail,
             wikra_commands::save_markdown_document,

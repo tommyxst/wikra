@@ -32,6 +32,12 @@ export type OpenedWorkspace = {
   recovered: string[]
   recoveryErrors: RecoveryErrorDto[]
   pendingRequestId: string | null
+  configStatus: VaultConfigStatus
+  configPath: string
+  configError: string | null
+  wikiRoots: string[]
+  rawDirs: string[]
+  newPageDir: string | null
 }
 
 export type RecentCapture = {
@@ -394,6 +400,7 @@ export interface LibraryDocSummary {
   pendingConflictCount: number
   wikraCore: boolean
   status?: string | null
+  zone: 'wiki' | 'human'
 }
 
 export interface RawFileSummary {
@@ -409,6 +416,9 @@ export interface RawFileSummary {
 
 export interface LibraryTree {
   rawDir: string
+  wikiRoots: string[]
+  rawDirs: string[]
+  humanDirs: string[]
   wikiPages: LibraryDocSummary[]
   rawFiles: RawFileSummary[]
 }
@@ -437,6 +447,7 @@ export interface DocTaskItem {
 
 export interface DocumentDetail {
   kind: 'wiki' | 'raw'
+  zone: 'wiki' | 'human' | 'raw'
   path: string
   title: string
   body: string
@@ -669,6 +680,12 @@ export interface AgentIntegration {
   snippets: AgentIntegrationSnippets
   skillPath: string
   skillExists: boolean
+  configStatus: VaultConfigStatus
+  wikiRoots: string[]
+  rawRoots: string[]
+  excludeDirs: string[]
+  schemaPath: string | null
+  indexPath: string | null
 }
 
 export interface ExportSkillResult {
@@ -765,5 +782,146 @@ export interface GlobalSearchHit {
   subtitle: string
   targetPath: string
   citationId: string | null
+}
+
+// ============================================================================
+// Wikra P0.5 Frozen Vault Config & Metadata Backfill Contracts (§3.2)
+// ============================================================================
+
+export type VaultZone = 'exclude' | 'raw' | 'wiki' | 'human'
+
+export type VaultConfigStatus =
+  | 'configured'
+  | 'standard_default'
+  | 'sidecar'
+  | 'corrupt'
+  | 'migrated_missing'
+
+export interface VaultTypeDirs {
+  concept?: string | null
+  entity?: string | null
+  decision?: string | null
+  synthesis?: string | null
+}
+
+export interface VaultConfig {
+  version: number
+  wikiRoots: string[]
+  rawDirs: string[]
+  humanDirs: string[]
+  excludeDirs: string[]
+  captureDir: string
+  clipsDir: string
+  newPageDir: string | null
+  typeDirs: VaultTypeDirs
+  schemaPath: string | null
+  indexPath: string | null
+  logPath: string | null
+  mcpRawAllow: string[]
+}
+
+export interface RegisteredRawDir {
+  path: string
+  count: number
+}
+
+export interface VaultConfigState {
+  configStatus: VaultConfigStatus
+  configPath: string
+  revision: string
+  config: VaultConfig
+  topLevelDirs: string[]
+  registeredRawDirs: RegisteredRawDir[]
+  diagnostics: string[]
+}
+
+export type VaultLayoutRiskKind =
+  | 'mixed_directory'
+  | 'duplicate_stem'
+  | 'domain_bucket_subdirs'
+  | 'nested_schema_found'
+
+export interface VaultLayoutRisk {
+  kind: VaultLayoutRiskKind
+  label: string
+  detail: string
+  samples: string[]
+}
+
+export interface VaultDirCandidate {
+  path: string
+  parentPath: string | null
+  depth: number
+  excludedByDraft: boolean
+  mdCount: number | null
+  nonMdCount: number | null
+  suggestedZone: VaultZone
+  reason: string
+  risks: VaultLayoutRisk[]
+  suggestedTypeDir: 'concept' | 'entity' | 'decision' | 'synthesis' | null
+  suggestedNewPageDir: string | null
+}
+
+export interface VaultMappingScan {
+  dirs: VaultDirCandidate[]
+  rootMdCount: number
+  schemaCandidates: string[]
+  recommendedConfig: VaultConfig
+}
+
+export interface MetadataFieldSuggestion {
+  field: 'type' | 'created'
+  value: string
+  reason: string
+}
+
+export interface MetadataBackfillPage {
+  path: string
+  title: string
+  wikiRoot: string
+  expectedHash: string
+  hasFrontmatter: boolean
+  hasBom: boolean
+  lineEnding: 'crlf' | 'lf'
+  hasCommentsOrCustomFields: boolean
+  suggestions: MetadataFieldSuggestion[]
+  missingManualNotes: string[]
+  beforeHead: string
+  afterHead: string
+}
+
+export interface MetadataManualPage {
+  path: string
+  title: string
+  wikiRoot: string
+  notes: string[]
+}
+
+export interface MetadataSkippedPage {
+  path: string
+  title: string
+  wikiRoot: string
+  reasonKind: 'unclosed_block' | 'managed_false' | 'complex_yaml'
+  reasonLabel: string
+  detail: string
+}
+
+export interface MetadataBackfillPreview {
+  configRevision: string
+  wikiRoots: string[]
+  candidates: MetadataBackfillPage[]
+  manualOnly: MetadataManualPage[]
+  skipped: MetadataSkippedPage[]
+}
+
+export interface MetadataBackfillSelection {
+  path: string
+  expectedHash: string
+  fields: Array<'type' | 'created'>
+}
+
+export interface MetadataBackfillApplyResult {
+  changeset: ChangesetItem | null
+  updatedCount: number
 }
 

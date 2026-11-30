@@ -106,6 +106,7 @@ pub(crate) struct SearchReader {
     connection: Connection,
     files: Arc<WorkspaceFiles>,
     build: Arc<Mutex<()>>,
+    vault: Arc<RwLock<LoadedVaultConfig>>,
 }
 
 impl Storage {
@@ -121,6 +122,7 @@ impl WorkspaceStorage {
             connection: self.connect()?,
             files: self.files.clone(),
             build: self.search_build.clone(),
+            vault: self.vault.clone(),
         })
     }
 }
@@ -164,7 +166,11 @@ impl SearchReader {
                 e,
             )
         })?;
-        if self.generation()? == before {
+        let current = self.generation()?;
+        if current == before || current.is_none() {
+            self.scan_workspace()?;
+        }
+        if self.generation()?.is_none() {
             self.scan_workspace()?;
         }
         self.connection.query_row(
@@ -174,6 +180,7 @@ impl SearchReader {
     }
 
     fn scan_workspace(&mut self) -> Result<usize, StorageError> {
+        let config = self.vault.read().unwrap().clone();
         // Saves publish directly to the index. Keep changes that finish during this scan.
         let watermark: i64 = self
             .connection
@@ -234,7 +241,10 @@ impl SearchReader {
                 );
             }
         }
-        let (entries, mut skipped) = self.files.markdown_entries().map_err(source_error)?;
+        let (entries, mut skipped) = self
+            .files
+            .markdown_entries_filtered(&config.config)
+            .map_err(source_error)?;
         let racy_cutoff = racy_cutoff_filetime();
         let mut read_count = 0usize;
         let staging = self.connection.transaction().map_err(index_error)?;
@@ -309,15 +319,24 @@ impl SearchReader {
             }
         }
         staging.commit().map_err(index_error)?;
-        self.publish_scan(watermark, skipped + captured.len())?;
+        self.publish_scan(watermark, skipped + captured.len(), &config)?;
         Ok(read_count)
     }
 
-    fn publish_scan(&mut self, watermark: i64, skipped: usize) -> Result<(), StorageError> {
+    fn publish_scan(
+        &mut self,
+        watermark: i64,
+        skipped: usize,
+        scanned: &LoadedVaultConfig,
+    ) -> Result<(), StorageError> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(index_error)?;
+        let current = self.vault.read().unwrap();
+        if current.revision != scanned.revision || current.config != scanned.config {
+            return Ok(());
+        }
         tx.execute(
             "DELETE FROM temp.scanned_changes WHERE relative_path IN
                  (SELECT relative_path FROM notes WHERE rowid > ?1)
@@ -376,6 +395,7 @@ impl SearchReader {
     ) -> Result<SearchPage, StorageError> {
         self.check_interval(from_utc, until_utc)?;
         self.ensure_index_fresh()?;
+        let current = self.vault.read().unwrap().clone();
         let snapshot = self.connection.transaction().map_err(index_error)?;
         let skipped: u32 = snapshot
             .query_row(
@@ -383,19 +403,25 @@ impl SearchReader {
                 [],
                 |row| row.get(0),
             )
-            .map_err(index_error)?;
+            .optional()
+            .map_err(index_error)?
+            .unwrap_or(0);
         let trimmed = query.trim();
+        let permitted = |hit: &SearchHit| {
+            self.files
+                .path_allows(&hit.0, &current.config, |zone| zone != Zone::Exclude)
+        };
         let mut hits = if let Some(fts_phrase) = fts_trigram_phrase(trimmed) {
             let mut statement = snapshot
                 .prepare(
                     "SELECT d.relative_path, d.captured_at, d.revision,
-                         substr(d.body, max(1, instr(lower(d.body), lower(?1)) - ?5), ?6),
-                         substr(ltrim(d.body, ' ' || char(9, 10, 13, 12288, 65279)), 1, ?8)
+                         substr(d.body, max(1, instr(lower(d.body), lower(?1)) - ?4), ?5),
+                         substr(ltrim(d.body, ' ' || char(9, 10, 13, 12288, 65279)), 1, ?6)
                      FROM search_documents d
-                     WHERE d.rowid IN (SELECT rowid FROM search_documents_fts WHERE search_documents_fts MATCH ?9)
+                     WHERE d.rowid IN (SELECT rowid FROM search_documents_fts WHERE search_documents_fts MATCH ?7)
                        AND (?2 IS NULL OR d.captured_at >= ?2) AND (?3 IS NULL OR d.captured_at < ?3)
                        AND (instr(lower(d.relative_path), lower(?1)) > 0 OR instr(lower(d.body), lower(?1)) > 0)
-                     ORDER BY d.captured_at DESC, d.relative_path LIMIT ?7 OFFSET ?4",
+                     ORDER BY d.captured_at DESC, d.relative_path",
                 )
                 .map_err(index_error)?;
             statement
@@ -404,28 +430,29 @@ impl SearchReader {
                         trimmed,
                         from_utc,
                         until_utc,
-                        offset,
                         LEADING_CONTEXT_CHARS,
                         EXCERPT_CHARS,
-                        (PAGE_SIZE + 1) as i64,
                         TITLE_CHARS,
                         fts_phrase,
                     ],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .map_err(index_error)?
+                .filter(|hit| hit.as_ref().map_or(true, &permitted))
+                .skip(offset as usize)
+                .take(PAGE_SIZE + 1)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(index_error)?
         } else {
             let mut statement = snapshot
                 .prepare(
                     "SELECT relative_path, captured_at, revision,
-                         substr(body, max(1, instr(lower(body), lower(?1)) - ?5), ?6),
-                         substr(ltrim(body, ' ' || char(9, 10, 13, 12288, 65279)), 1, ?8)
+                         substr(body, max(1, instr(lower(body), lower(?1)) - ?4), ?5),
+                         substr(ltrim(body, ' ' || char(9, 10, 13, 12288, 65279)), 1, ?6)
                      FROM search_documents
                      WHERE (?2 IS NULL OR captured_at >= ?2) AND (?3 IS NULL OR captured_at < ?3)
                        AND (?1 = '' OR instr(lower(relative_path), lower(?1)) > 0 OR instr(lower(body), lower(?1)) > 0)
-                     ORDER BY captured_at DESC, relative_path LIMIT ?7 OFFSET ?4",
+                     ORDER BY captured_at DESC, relative_path",
                 )
                 .map_err(index_error)?;
             statement
@@ -434,15 +461,16 @@ impl SearchReader {
                         trimmed,
                         from_utc,
                         until_utc,
-                        offset,
                         LEADING_CONTEXT_CHARS,
                         EXCERPT_CHARS,
-                        (PAGE_SIZE + 1) as i64,
                         TITLE_CHARS,
                     ],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .map_err(index_error)?
+                .filter(|hit| hit.as_ref().map_or(true, &permitted))
+                .skip(offset as usize)
+                .take(PAGE_SIZE + 1)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(index_error)?
         };
@@ -493,6 +521,11 @@ impl SearchReader {
             ));
         }
         let file_path = physical_path(relative_path);
+        let current = self.vault.read().unwrap();
+        let (_, path) = self
+            .files
+            .markdown_file_with(file_path, &current.config, |zone| zone != Zone::Exclude)
+            .map_err(source_error)?;
         let capture: Option<(String, String)> = self
             .connection
             .query_row(
@@ -522,7 +555,7 @@ impl SearchReader {
                 ));
             }
         }
-        let bytes = read_source_bytes(&self.files, relative_path).map_err(source_error)?;
+        let bytes = read_source_file(&path, relative_path).map_err(source_error)?;
         let revision = revision_hash(&bytes);
         let mut body = String::from_utf8(bytes).map_err(|e| {
             error(
@@ -547,6 +580,30 @@ impl SearchReader {
         };
         Ok((state.to_owned(), revision, body))
     }
+}
+
+pub(super) fn forget_excluded(
+    conn: &Connection,
+    files: &WorkspaceFiles,
+    config: &VaultConfig,
+) -> Result<(), StorageError> {
+    let mut query = conn
+        .prepare("SELECT relative_path FROM search_documents")
+        .map_err(index_error)?;
+    let paths = query
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(index_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(index_error)?;
+    let mut remove = conn
+        .prepare("DELETE FROM search_documents WHERE relative_path = ?1")
+        .map_err(index_error)?;
+    for path in paths {
+        if !files.path_allows(&path, config, |zone| zone != Zone::Exclude) {
+            remove.execute([path]).map_err(index_error)?;
+        }
+    }
+    Ok(())
 }
 
 fn source_error(detail: std::io::Error) -> StorageError {
@@ -783,8 +840,9 @@ mod tests {
     #[test]
     fn publishing_an_older_scan_keeps_captures_and_wiki_updates() {
         let dir = TestDir::new();
+        fs::create_dir(dir.0.join("wiki")).unwrap();
         let mut storage = open(&dir);
-        let wiki = "existing-wiki.md";
+        let wiki = "wiki/existing-wiki.md";
         storage.create_wiki_target(wiki).unwrap();
         let mut scanner = storage.search_reader().unwrap();
         scanner.rebuild_search_index().unwrap();
@@ -810,10 +868,11 @@ mod tests {
             .create_wiki_suggestion(None, wiki, "索引期间的建议", "更新索引")
             .unwrap();
         storage.apply_wiki_suggestion(&suggestion.id).unwrap();
-        storage.create_wiki_target("new-wiki.md").unwrap();
+        storage.create_wiki_target("wiki/new-wiki.md").unwrap();
 
         // Re-publish the staged view from before the notes and Wiki writes.
-        scanner.publish_scan(0, 0).unwrap();
+        let config = scanner.vault.read().unwrap().clone();
+        scanner.publish_scan(0, 0, &config).unwrap();
         let hits = search.search_records("并发保存", None, None, 0).unwrap().0;
         assert_eq!(hits.len(), 1);
         assert!(
@@ -831,8 +890,74 @@ mod tests {
         );
         assert_eq!(
             search.search_records("new-wiki", None, None, 0).unwrap().0[0].0,
-            "new-wiki.md"
+            "wiki/new-wiki.md"
         );
+    }
+
+    #[test]
+    fn changing_vault_config_blocks_a_staged_scan_and_stale_fts_pages() {
+        let dir = TestDir::new();
+        fs::create_dir(dir.0.join("private")).unwrap();
+        fs::create_dir(dir.0.join("wiki")).unwrap();
+        let private = "private/secret.md";
+        let public = "wiki/public.md";
+        let body = "FilterToken 中文";
+        fs::write(dir.0.join(private), body).unwrap();
+        fs::write(dir.0.join(public), body).unwrap();
+        let mut storage = open(&dir);
+        let mut scanner = storage.search_reader().unwrap();
+        let old = storage.loaded_vault();
+        scanner.scan_workspace().unwrap();
+        assert_eq!(
+            scanner
+                .search_records("FilterToken", None, None, 0)
+                .unwrap()
+                .0
+                .len(),
+            2
+        );
+        let mut config = old.config.clone();
+        config.exclude_dirs.push("private".into());
+        storage.save_vault_config(&old.revision, config).unwrap();
+        scanner.publish_scan(0, 0, &old).unwrap();
+        assert!(
+            !storage
+                .connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM search_documents WHERE relative_path = ?1)",
+                    [private],
+                    |row| row.get::<_, bool>(0)
+                )
+                .unwrap()
+        );
+        scanner.ensure_index_fresh().unwrap();
+
+        let hash = revision_hash(body.as_bytes());
+        upsert_document(
+            &storage.connection,
+            private,
+            Some("2025-01-01"),
+            &hash,
+            body,
+        )
+        .unwrap();
+        for term in ["FilterToken", "中文"] {
+            let (hits, more, _) = scanner.search_records(term, None, None, 0).unwrap();
+            assert!(!more);
+            assert_eq!(
+                hits.iter().map(|hit| hit.0.as_str()).collect::<Vec<_>>(),
+                [public]
+            );
+            assert!(
+                scanner
+                    .search_records(term, None, None, 1)
+                    .unwrap()
+                    .0
+                    .is_empty()
+            );
+        }
+        assert!(scanner.read_record_source(private, &hash).is_err());
+        assert_eq!(scanner.read_record_source(public, &hash).unwrap().2, body);
     }
 
     #[test]

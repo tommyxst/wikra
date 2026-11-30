@@ -5,7 +5,8 @@ use tauri_plugin_dialog::DialogExt;
 use crate::capture_commands::with_workspace;
 use crate::dto::AppError;
 use crate::platform::{display_local_path, open_file_default, reveal_file_in_explorer};
-use crate::storage::{is_in_capture_dir, physical_path, wiki::CAPTURE_TARGET_MESSAGE};
+use crate::storage::{physical_path, wiki::CAPTURE_TARGET_MESSAGE};
+use crate::vault_config::Zone;
 use crate::workspace::{capture_picker_path, picked_capture_directory, workspace_root};
 
 const INVALID_ROOT: &str = "请选择可访问的工作区文件夹";
@@ -37,6 +38,7 @@ pub(crate) async fn pick_workspace_folder(
         "root" => ("选择工作区目录", None),
         "capture" => ("选择保存目录", Some(INVALID_CAPTURE)),
         "raw" => ("选择原始文件目录（raw）", Some(INVALID_RAW)),
+        "subdir" => ("选择工作区子目录", Some("请选择工作区内的子目录")),
         _ => return Err(AppError::invalid("workspace", "无效的目录选择类型")),
     };
 
@@ -65,7 +67,8 @@ pub(crate) async fn pick_workspace_folder(
             .ok_or_else(|| AppError::invalid("workspace", subdir_error.unwrap_or(INVALID_ROOT)))?;
         if let Some(message) = subdir_error {
             let checked_root = checked_root.expect("subdirectory requires valid root");
-            return picked_capture_directory(&checked_root, &capture_dir, path)
+            let current = if kind == "subdir" { "" } else { &capture_dir };
+            return picked_capture_directory(&checked_root, current, path)
                 .map(Some)
                 .map_err(|e| {
                     AppError::new(
@@ -202,12 +205,8 @@ pub(crate) async fn pick_workspace_markdown(
         "tasks" => "选择任务清单 Markdown 文件",
         _ => return Err(AppError::invalid("wiki", "无效的文件用途")),
     };
-    let (files, capture_dir, captured) = with_workspace(window.clone(), session, |storage| {
-        Ok((
-            storage.workspace_files(),
-            storage.capture_dir().to_owned(),
-            storage.capture_paths()?,
-        ))
+    let (files, captured) = with_workspace(window.clone(), session, |storage| {
+        Ok((storage.workspace_files(), storage.capture_paths()?))
     })
     .await?;
 
@@ -226,8 +225,12 @@ pub(crate) async fn pick_workspace_markdown(
         };
         let invalid = || AppError::invalid("wiki", INVALID_MARKDOWN);
         let path = selected.as_path().ok_or_else(invalid)?;
-        let (key, full) = files.picked_markdown(path).map_err(|_| invalid())?;
-        if is_in_capture_dir(&key, &capture_dir) || captured.contains(&key) {
+        let (key, full) = files
+            .picked_markdown(path, |zone| {
+                zone == Zone::Wiki || kind == "tasks" && zone == Zone::Human
+            })
+            .map_err(|_| invalid())?;
+        if captured.contains(&key) {
             return Err(AppError::invalid("wiki", CAPTURE_TARGET_MESSAGE));
         }
         std::fs::read_to_string(full).map_err(|_| invalid())?;
@@ -242,12 +245,8 @@ pub(crate) async fn list_workspace_markdown_files(
     window: WebviewWindow,
     session: String,
 ) -> Result<Vec<String>, AppError> {
-    let (files, capture_dir, captured) = with_workspace(window, session, |storage| {
-        Ok((
-            storage.workspace_files(),
-            storage.capture_dir().to_owned(),
-            storage.capture_paths()?,
-        ))
+    let (files, captured) = with_workspace(window, session, |storage| {
+        Ok((storage.workspace_files(), storage.capture_paths()?))
     })
     .await?;
     async_runtime::spawn_blocking(move || {
@@ -260,9 +259,13 @@ pub(crate) async fn list_workspace_markdown_files(
                 Some(error.to_string()),
             )
         })?;
+        let loaded = files.vault.read().unwrap();
         let mut result: Vec<String> = paths
             .into_iter()
-            .filter(|path| !is_in_capture_dir(path, &capture_dir) && !captured.contains(path))
+            .filter(|path| {
+                matches!(loaded.config.classify(path), Zone::Wiki | Zone::Human)
+                    && !captured.contains(path)
+            })
             .collect();
         result.sort();
         Ok(result)

@@ -343,15 +343,22 @@ impl Storage {
                 "{ITEM_SUMMARY} ORDER BY i.saved_at DESC, i.rowid DESC"
             ))
             .map_err(db)?;
-        statement
+        let items: Vec<InboxItemSummaryDto> = statement
             .query_map([], map_summary)
             .map_err(db)?
             .collect::<Result<_, _>>()
-            .map_err(db)
+            .map_err(db)?;
+        Ok(items
+            .into_iter()
+            .filter(|item| self.path_is_visible(&item.raw_path))
+            .collect())
     }
 
     pub(crate) fn inbox_item(&self, id: &str) -> Result<InboxItemDetailDto, StorageError> {
         let summary = item_summary(&self.connection, id)?;
+        if !self.path_is_visible(&summary.raw_path) {
+            return Err(invalid(STAGE, "该原文已被排除"));
+        }
         let paragraphs = item_paragraphs(&self.connection, id)?
             .into_iter()
             .map(|p| InboxParagraphDto {
@@ -383,9 +390,13 @@ impl Storage {
              WHERE c.inbox_id = ?1 AND p.state <> 'reverted' ORDER BY p.path",
             )
             .map_err(db)?;
-        let related_page_paths = pages
+        let related_page_paths: Vec<String> = pages
             .query_map([id], |row| row.get(0))
             .map_err(db)?
+            .filter(|row| {
+                row.as_ref()
+                    .map_or(true, |path: &String| self.path_is_visible(path))
+            })
             .collect::<Result<_, _>>()
             .map_err(db)?;
         Ok(InboxItemDetailDto {
@@ -411,20 +422,28 @@ impl Storage {
         &mut self,
         clip: IngestedClip,
     ) -> Result<InboxItemDetailDto, StorageError> {
-        let clips_dir = self.clips_dir();
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
         let (id, time) = database_identity(&tx, STAGE)?;
+        let loaded = self.workspace.loaded_vault();
+        let clips_dir = &loaded.config.clips_dir;
         let month: String = tx
             .query_row("SELECT strftime('%Y/%m','now','localtime')", [], |row| {
                 row.get(0)
             })
             .map_err(db)?;
         let relative_path = format!("{clips_dir}/{month}/{}-{}.md", slug(&clip.title), &id[..12]);
-        let edit = MarkdownEdit::load(&self.workspace.files, &relative_path, true, STAGE)?;
-        if !documents::in_directory(&edit.key, &clips_dir) || edit.before.is_some() {
+        let edit = MarkdownEdit::load_in(
+            &self.workspace.files,
+            &relative_path,
+            true,
+            STAGE,
+            &loaded.config,
+            |zone| zone == Zone::Raw,
+        )?;
+        if edit.before.is_some() {
             return Err(conflict(
                 STAGE,
                 "原文目录已被移动或文件已存在，请重新选择工作区",
@@ -541,6 +560,9 @@ impl Storage {
         mode: CompileMode,
     ) -> Result<Option<InboxCompilation>, StorageError> {
         let item = item_summary(&self.connection, id)?;
+        if !self.workspace.allows_model_source(&item.raw_path) {
+            return Err(invalid(STAGE, "该原文已超出当前整理范围"));
+        }
         if item.fetch_status == "stub" {
             return Err(invalid(STAGE, "请先在收件箱补全原文再整理"));
         }

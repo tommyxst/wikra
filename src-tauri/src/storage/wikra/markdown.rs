@@ -432,6 +432,133 @@ pub(crate) fn line_ending(body: &str) -> &'static str {
     }
 }
 
+pub(super) struct FrontmatterInsertion {
+    position: usize,
+    pub has_frontmatter: bool,
+    pub has_bom: bool,
+    pub has_comments_or_custom_fields: bool,
+    pub keys: std::collections::HashSet<String>,
+}
+
+impl FrontmatterInsertion {
+    pub fn inspect(body: &str, parsed: &Markdown) -> Result<Self, &'static str> {
+        let has_bom = body.starts_with('\u{feff}');
+        let bom = if has_bom { '\u{feff}'.len_utf8() } else { 0 };
+        let mut result = Self {
+            position: bom,
+            has_frontmatter: false,
+            has_bom,
+            has_comments_or_custom_fields: false,
+            keys: Default::default(),
+        };
+        if parsed.blocked() {
+            return Err("unclosed_block");
+        }
+        if parsed.managed_false() {
+            return Err("managed_false");
+        }
+        let mut lines = body[bom..].split_inclusive('\n');
+        let Some(open) = lines.next().filter(|line| line.trim_end() == "---") else {
+            return Ok(result);
+        };
+        if parsed.content_start == bom {
+            return Err("unclosed_block");
+        }
+        result.position += open.len();
+        result.has_frontmatter = true;
+        let mut block_scalar = false;
+        for raw in lines {
+            let line = raw.trim_end_matches(['\r', '\n']);
+            if matches!(line.trim_end(), "---" | "...") {
+                return Ok(result);
+            }
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                if trimmed.starts_with('#') {
+                    result.has_comments_or_custom_fields = true;
+                } else if line.starts_with(' ') || trimmed.starts_with("- ") {
+                    let special_key = trimmed
+                        .split_once(':')
+                        .is_some_and(|(key, _)| key == "<<" || key.starts_with(['"', '\'', '?']));
+                    if result.keys.is_empty() || !block_scalar && special_key {
+                        return Err("complex_yaml");
+                    }
+                    result.has_comments_or_custom_fields = true;
+                } else {
+                    let (key, value) = line.split_once(':').ok_or("complex_yaml")?;
+                    let key = key.trim_end().to_ascii_lowercase();
+                    if key.is_empty()
+                        || !key
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+                        || !value.is_empty() && !value.starts_with(char::is_whitespace)
+                        || !yaml_value_closed(value)
+                        || !result.keys.insert(key.clone())
+                    {
+                        return Err("complex_yaml");
+                    }
+                    block_scalar = value.trim_start().starts_with(['|', '>']);
+                    result.has_comments_or_custom_fields |= !matches!(
+                        key.as_str(),
+                        "type" | "doctype" | "created" | "createdat" | "title" | "wikra-managed"
+                    ) || value.contains('#');
+                }
+            }
+            result.position += raw.len();
+        }
+        Err("unclosed_block")
+    }
+
+    pub fn insert<'a>(
+        &self,
+        body: &str,
+        fields: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> String {
+        let lb = line_ending(body);
+        let mut block = String::new();
+        if !self.has_frontmatter {
+            block.push_str("---");
+            block.push_str(lb);
+        }
+        for (field, value) in fields {
+            block.push_str(field);
+            block.push_str(": ");
+            block.push_str(value);
+            block.push_str(lb);
+        }
+        if !self.has_frontmatter {
+            block.push_str("---");
+            block.push_str(lb);
+        }
+        format!(
+            "{}{block}{}",
+            &body[..self.position],
+            &body[self.position..]
+        )
+    }
+}
+
+fn yaml_value_closed(value: &str) -> bool {
+    let value = without_yaml_comment(value).trim();
+    if !value.starts_with(['[', '{', '"', '\'']) {
+        return true;
+    }
+    let mut quote = YamlQuote::default();
+    let mut brackets = Vec::new();
+    for ch in value.chars() {
+        if quote.update(ch, true) {
+            continue;
+        }
+        match ch {
+            '[' => brackets.push(']'),
+            '{' => brackets.push('}'),
+            ']' | '}' if brackets.pop() != Some(ch) => return false,
+            _ => (),
+        }
+    }
+    brackets.is_empty() && quote.delimiter.is_none()
+}
+
 pub(super) fn insert_block(body: &str, position: usize, block: &str) -> String {
     let (before, after) = body.split_at(position);
     let lb = line_ending(body);

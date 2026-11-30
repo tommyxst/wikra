@@ -104,6 +104,14 @@ pub struct OpenedWorkspaceDto {
     pub recovered: Vec<String>,
     pub recovery_errors: Vec<RecoveryErrorDto>,
     pub pending_request_id: Option<String>,
+    #[cfg(windows)]
+    pub config_status: crate::vault_config::ConfigStatus,
+    #[cfg(windows)]
+    pub config_path: String,
+    pub config_error: Option<String>,
+    pub wiki_roots: Vec<String>,
+    pub raw_dirs: Vec<String>,
+    pub new_page_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

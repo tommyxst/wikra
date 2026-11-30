@@ -1,10 +1,12 @@
 use serde::{Deserialize, Serialize};
 
 use super::ConflictDto;
+use crate::vault_config::{ConfigStatus, VaultConfig, VaultTypeDirs, Zone};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LibraryDocSummaryDto {
+    pub zone: Zone,
     pub path: String,
     pub title: String,
     pub folder: String,
@@ -36,6 +38,9 @@ pub(crate) struct RawFileSummaryDto {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LibraryTreeDto {
     pub raw_dir: String,
+    pub wiki_roots: Vec<String>,
+    pub raw_dirs: Vec<String>,
+    pub human_dirs: Vec<String>,
     pub wiki_pages: Vec<LibraryDocSummaryDto>,
     pub raw_files: Vec<RawFileSummaryDto>,
 }
@@ -71,6 +76,7 @@ pub(crate) struct DocTaskItemDto {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DocumentDetailDto {
+    pub zone: Zone,
     pub kind: &'static str,
     pub path: String,
     pub title: String,
@@ -357,6 +363,176 @@ pub(crate) struct AgentIntegrationDto {
     pub snippets: McpSnippetsDto,
     pub skill_path: String,
     pub skill_exists: bool,
+    pub config_status: ConfigStatus,
+    pub wiki_roots: Vec<String>,
+    pub raw_roots: Vec<String>,
+    pub exclude_dirs: Vec<String>,
+    pub schema_path: Option<String>,
+    pub index_path: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", remote = "VaultConfig")]
+struct VaultConfigFields {
+    version: u32,
+    wiki_roots: Vec<String>,
+    raw_dirs: Vec<String>,
+    human_dirs: Vec<String>,
+    exclude_dirs: Vec<String>,
+    capture_dir: String,
+    clips_dir: String,
+    new_page_dir: Option<String>,
+    type_dirs: VaultTypeDirs,
+    schema_path: Option<String>,
+    index_path: Option<String>,
+    log_path: Option<String>,
+    mcp_raw_allow: Vec<String>,
+    #[serde(skip)]
+    legacy_schema: bool,
+    #[serde(skip)]
+    standard_default: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct VaultConfigDto(#[serde(with = "VaultConfigFields")] pub VaultConfig);
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RegisteredRawDirDto {
+    pub path: String,
+    pub count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VaultConfigStateDto {
+    pub config_status: ConfigStatus,
+    pub config_path: String,
+    pub revision: String,
+    pub config: VaultConfigDto,
+    pub top_level_dirs: Vec<String>,
+    pub registered_raw_dirs: Vec<RegisteredRawDirDto>,
+    pub diagnostics: Vec<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VaultLayoutRiskDto {
+    pub kind: &'static str,
+    pub label: &'static str,
+    pub detail: String,
+    pub samples: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VaultDirCandidateDto {
+    pub path: String,
+    pub parent_path: Option<String>,
+    pub depth: usize,
+    pub excluded_by_draft: bool,
+    pub md_count: Option<usize>,
+    pub non_md_count: Option<usize>,
+    pub suggested_zone: Zone,
+    pub reason: &'static str,
+    pub risks: Vec<VaultLayoutRiskDto>,
+    pub suggested_type_dir: Option<&'static str>,
+    pub suggested_new_page_dir: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VaultMappingScanDto {
+    pub dirs: Vec<VaultDirCandidateDto>,
+    pub root_md_count: usize,
+    pub schema_candidates: Vec<String>,
+    pub recommended_config: VaultConfigDto,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum MetadataField {
+    Type,
+    Created,
+}
+
+impl MetadataField {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Type => "type",
+            Self::Created => "created",
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct MetadataFieldSuggestionDto {
+    pub field: MetadataField,
+    pub value: String,
+    pub reason: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MetadataBackfillPageDto {
+    pub path: String,
+    pub title: String,
+    pub wiki_root: String,
+    pub expected_hash: String,
+    pub has_frontmatter: bool,
+    pub has_bom: bool,
+    pub line_ending: &'static str,
+    pub has_comments_or_custom_fields: bool,
+    pub suggestions: Vec<MetadataFieldSuggestionDto>,
+    pub missing_manual_notes: Vec<&'static str>,
+    pub before_head: String,
+    pub after_head: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MetadataManualPageDto {
+    pub path: String,
+    pub title: String,
+    pub wiki_root: String,
+    pub notes: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MetadataSkippedPageDto {
+    pub path: String,
+    pub title: String,
+    pub wiki_root: String,
+    pub reason_kind: &'static str,
+    pub reason_label: &'static str,
+    pub detail: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MetadataBackfillPreviewDto {
+    pub config_revision: String,
+    pub wiki_roots: Vec<String>,
+    pub candidates: Vec<MetadataBackfillPageDto>,
+    pub manual_only: Vec<MetadataManualPageDto>,
+    pub skipped: Vec<MetadataSkippedPageDto>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MetadataBackfillSelectionDto {
+    pub path: String,
+    pub expected_hash: String,
+    pub fields: Vec<MetadataField>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MetadataBackfillApplyResultDto {
+    pub changeset: Option<ChangesetItemDto>,
+    pub updated_count: usize,
 }
 
 #[derive(Serialize)]

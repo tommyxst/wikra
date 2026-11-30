@@ -556,7 +556,7 @@ fn r3_combines_deduplicates_and_streams_citations_and_falls_back_to_local() {
         "viking://resources/flash-marking-down/r3-test/daily/2025-01-06.md";
     let dir = TestDir::new();
     fs::create_dir(dir.0.join("inbox")).unwrap();
-    fs::create_dir(dir.0.join("archive")).unwrap();
+    fs::create_dir_all(dir.0.join("wiki/archive")).unwrap();
     let mut storage = Storage::open(&dir.0, Path::new("inbox"), ".state").unwrap();
     let saved = save_fixture(&mut storage, 1, "Quartz 本地原文");
     let duplicate = format!(
@@ -565,7 +565,7 @@ fn r3_combines_deduplicates_and_streams_citations_and_falls_back_to_local() {
     );
     for name in ["2025-01-06", "ref-a", "ref-b", "ref-c", "ref-d"] {
         fs::write(
-            dir.0.join("archive").join(format!("{name}.md")),
+            dir.0.join("wiki/archive").join(format!("{name}.md")),
             "Quartz 本地归档",
         )
         .unwrap();
@@ -604,7 +604,7 @@ fn r3_combines_deduplicates_and_streams_citations_and_falls_back_to_local() {
         );
         assert!(!prompt.contains("重复的每日文件"));
         assert!(!prompt.contains("应截断的召回"));
-        assert!(prompt.contains("archive/2025-01-06.md"));
+        assert!(prompt.contains("wiki/archive/2025-01-06.md"));
         assert_eq!(prompt.contains(ARCHIVE_DAY_URI), round == 0);
         assert_eq!(prompt.contains(HISTORY_URI), round == 0);
         let first_delta = json!({"choices":[{"delta":{"content":"结论 "}}]});

@@ -37,6 +37,65 @@ async fn read_workspace<T: Send + 'static>(
 }
 
 #[tauri::command]
+pub(crate) async fn get_vault_config(
+    window: WebviewWindow,
+    session: String,
+) -> CommandResult<VaultConfigStateDto> {
+    read_workspace(window, session, |storage| Ok(storage.get_vault_config()?)).await
+}
+
+#[tauri::command]
+pub(crate) async fn scan_vault_mapping(
+    window: WebviewWindow,
+    session: String,
+    draft_excludes: Vec<String>,
+    inspect_dirs: Option<Vec<String>>,
+) -> CommandResult<VaultMappingScanDto> {
+    read_workspace(window, session, move |storage| {
+        Ok(storage.scan_vault_mapping(&draft_excludes, inspect_dirs.as_deref())?)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn save_vault_config(
+    window: WebviewWindow,
+    session: String,
+    expected_revision: String,
+    config: VaultConfigDto,
+) -> CommandResult<VaultConfigStateDto> {
+    with_workspace(window, session, move |storage| {
+        Ok(storage.save_vault_config(&expected_revision, config.0)?)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn preview_vault_metadata(
+    window: WebviewWindow,
+    session: String,
+    scope: Option<String>,
+) -> CommandResult<MetadataBackfillPreviewDto> {
+    read_workspace(window, session, move |storage| {
+        Ok(storage.preview_vault_metadata(scope.as_deref())?)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn apply_vault_metadata(
+    window: WebviewWindow,
+    session: String,
+    config_revision: String,
+    selections: Vec<MetadataBackfillSelectionDto>,
+) -> CommandResult<MetadataBackfillApplyResultDto> {
+    with_workspace(window, session, move |storage| {
+        Ok(storage.apply_vault_metadata(&config_revision, &selections)?)
+    })
+    .await
+}
+
+#[tauri::command]
 pub(crate) async fn list_library_tree(
     window: WebviewWindow,
     session: String,
@@ -346,8 +405,10 @@ pub(crate) async fn run_semantic_lint(
         Ok((plan, model))
     })
     .await?;
+    let workspace = workspace_for_session(window.clone(), session.clone()).await?;
     let (plan, findings) = blocking(move || {
         let findings = if let Some(model) = model {
+            workspace.with_storage(|storage| plan.verify_scope(storage))?;
             plan.run(&model)?
         } else {
             Vec::new()
@@ -467,7 +528,9 @@ pub(crate) async fn teachback_turn(
     let step = step as u8;
     let (page, model) = read_workspace(window.clone(), session.clone(), move |storage| {
         let page = storage.read_document_detail(&page_path)?;
-        if page.kind != "wiki" {
+        if page.zone != crate::vault_config::Zone::Wiki
+            || storage.loaded_vault().config.is_meta_path(&page.path)
+        {
             return Err(AppError::invalid("wikra_teachback", "请选择知识页开始回忆"));
         }
         Ok((page, ModelAccess::load(storage)?))
@@ -481,7 +544,22 @@ pub(crate) async fn teachback_turn(
         return Ok(local_teachback(&page, step, answer));
     };
     let answer = answer.map(str::to_owned);
-    let result = blocking(move || generate_teachback(&model, &page, step, answer.as_deref())).await;
+    let workspace = workspace_for_session(window.clone(), session.clone()).await?;
+    let result = blocking(move || {
+        workspace.with_storage(|storage| {
+            if !storage.vault_policy_current() || !storage.allows_model_source(&page.path) {
+                return Err(AppError::from_message(
+                    "VERSION_CONFLICT",
+                    "wikra_teachback",
+                    true,
+                    "回忆材料的目录权限已变更",
+                ));
+            }
+            Ok(())
+        })?;
+        generate_teachback(&model, &page, step, answer.as_deref())
+    })
+    .await;
     workspace_for_session(window, session).await?;
     result
 }

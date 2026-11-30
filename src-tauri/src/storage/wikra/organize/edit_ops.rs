@@ -3,7 +3,8 @@ use serde_json::Value;
 
 use super::route::{CompileContext, heading_refs, review_page};
 use super::*;
-use crate::storage::wikra::documents::{Catalog, meta_path};
+use crate::storage::wikra::documents::Catalog;
+use crate::storage::wikra::markdown::FrontmatterInsertion;
 use crate::storage::wikra::markdown::{
     insert_block, match_quote, upsert_frontmatter_list, wiki_links,
 };
@@ -174,6 +175,9 @@ pub(in crate::storage::wikra) enum Action {
     FixMarker {
         id: String,
     },
+    FillFrontmatter {
+        fields: Vec<(String, String)>,
+    },
 }
 
 impl Action {
@@ -199,6 +203,7 @@ impl Action {
             Self::Alias { .. } => ("set_frontmatter_key", "补充别名"),
             Self::FixLink { .. } => ("add_link", "修复双链"),
             Self::FixMarker { .. } => ("set_frontmatter_key", "清理冲突标记"),
+            Self::FillFrontmatter { .. } => ("set_frontmatter_key", "补齐元信息"),
         }
     }
 }
@@ -289,16 +294,6 @@ fn number(reference: &str, prefix: char) -> Option<usize> {
         .parse::<usize>()
         .ok()?
         .checked_sub(1)
-}
-
-fn page_type(kind: &str) -> Option<&'static str> {
-    match kind {
-        "concept" => Some("concepts"),
-        "entity" => Some("entities"),
-        "decision" => Some("decisions"),
-        "synthesis" => Some("syntheses"),
-        _ => None,
-    }
 }
 
 fn safe_title(title: &str) -> String {
@@ -448,19 +443,21 @@ impl Routing {
                 let (Some(new), Some(reference)) = (new, alias.as_ref()) else {
                     continue;
                 };
-                let Some(dir) = page_type(&new.kind) else {
+                if !matches!(
+                    new.kind.as_str(),
+                    "concept" | "entity" | "decision" | "synthesis"
+                ) {
+                    continue;
+                }
+                let Some(dir) = context.catalog.config.resolve_new_page_dir(&new.kind) else {
                     continue;
                 };
                 let base = safe_title(&new.title);
-                let base = if meta_path(&format!("{base}.md")) {
-                    format!("{base} (2)")
-                } else {
-                    base
-                };
                 let mut title = base.clone();
-                let mut path = format!("wiki/{dir}/{title}.md");
+                let mut path = format!("{dir}/{title}.md");
                 let mut suffix = 2;
                 while context.catalog.paths.contains_key(&path.to_lowercase())
+                    || context.catalog.config.is_meta_path(&path)
                     || !context.catalog.stem_matches(&title).is_empty()
                     || context
                         .catalog
@@ -473,7 +470,7 @@ impl Routing {
                         .any(|target| target.title.eq_ignore_ascii_case(&title))
                 {
                     title = format!("{base} ({suffix})");
-                    path = format!("wiki/{dir}/{title}.md");
+                    path = format!("{dir}/{title}.md");
                     suffix += 1;
                 }
                 result.targets.push(Target {
@@ -535,6 +532,7 @@ impl ModelAccess {
         context: CompileContext,
         sources: &[Source],
     ) -> Result<CompilationOutput, AppError> {
+        context.check_scope(sources)?;
         let mut retries = 1;
         let (routes, ops) = if context.single_step {
             let prompt = format!(
@@ -554,6 +552,7 @@ impl ModelAccess {
                     ops: Vec::new(),
                 }
             } else {
+                context.check_scope(sources)?;
                 self.generate_budgeted(OPS_PROMPT, routes.ops_input(&context), &mut retries)?
             };
             (routes, ops)
@@ -806,7 +805,10 @@ fn normalize(
                     if !review.is_empty() {
                         op.review(review);
                     }
-                    if document.is_some_and(review_page) || target.kind == "decision" {
+                    if document.is_some_and(|doc| review_page(&context.catalog.config, doc))
+                        || target.kind == "decision"
+                        || context.catalog.config.is_decision_path(&target.path)
+                    {
                         op.review("决策页或核心页改动需要确认");
                     }
                     if target.conflicts {
@@ -1040,6 +1042,14 @@ pub(super) fn render(
                     super::super::markdown::remove_conflict_marker(body, id)
                         .ok_or("无法保留现有冲突标记格式")?
                 }
+                Action::FillFrontmatter { fields } => FrontmatterInsertion::inspect(body, &parsed)
+                    .map_err(|_| "无法保留现有元信息格式")?
+                    .insert(
+                        body,
+                        fields
+                            .iter()
+                            .map(|(field, value)| (field.as_str(), value.as_str())),
+                    ),
                 Action::Create { .. } => unreachable!(),
             }
         }

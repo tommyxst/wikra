@@ -85,7 +85,7 @@ pub(crate) struct PreparedChat {
     pub(crate) citations: Vec<CitationDto>,
     pub(crate) related_conflicts: Vec<ConflictDto>,
     capture_dir: String,
-    history: Vec<Value>,
+    history: Vec<ChatMessageDto>,
     notice: Option<String>,
 }
 
@@ -96,6 +96,18 @@ struct ChatSources {
 }
 
 impl PreparedChat {
+    pub(crate) fn refresh_scope(&mut self, storage: &Storage) {
+        self.citations
+            .retain(|cite| storage.chat_citation_allowed(cite));
+        self.related_conflicts
+            .retain(|item| storage.chat_conflict_allowed(item));
+        self.history
+            .retain(|message| storage.chat_message_allowed(message));
+        for (index, cite) in self.citations.iter_mut().enumerate() {
+            cite.index = index + 1;
+        }
+    }
+
     pub(crate) fn add_openviking_recall(&mut self, result: OpenVikingRecall) {
         let (daily_prefix, hits) = match result {
             Ok(Some(recall)) => recall,
@@ -176,7 +188,11 @@ impl PreparedChat {
             ));
         }
         let mut messages = vec![json!({"role": "system", "content": CHAT_PROMPT})];
-        messages.extend(self.history.iter().cloned());
+        messages.extend(
+            self.history
+                .iter()
+                .map(|m| json!({"role": m.role, "content": m.content})),
+        );
         messages.push(json!({
             "role": "user",
             "content": format!("{context}\n【用户提问】\n{question}")
@@ -231,6 +247,32 @@ fn map_conflict_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConflictDto> {
 }
 
 impl Storage {
+    pub(crate) fn chat_message_allowed(&self, message: &ChatMessageDto) -> bool {
+        message
+            .citations
+            .iter()
+            .all(|cite| self.chat_citation_allowed(cite))
+            && message
+                .related_conflicts
+                .iter()
+                .all(|item| self.chat_conflict_allowed(item))
+    }
+
+    fn chat_citation_allowed(&self, cite: &CitationDto) -> bool {
+        if cite.path.starts_with("viking://") {
+            self.memory_uri_allowed(&cite.path)
+        } else {
+            self.allows_model_source(&cite.path)
+        }
+    }
+
+    fn chat_conflict_allowed(&self, item: &ConflictDto) -> bool {
+        [&item.current_path, &item.incoming_path]
+            .into_iter()
+            .flatten()
+            .all(|path| self.allows_model_source(path))
+    }
+
     pub(crate) fn drawer_counts(&self) -> Result<DrawerCountsDto, StorageError> {
         let db_err = |e| database_error("drawer_counts", None, e);
         let open_conflicts = self
@@ -259,6 +301,19 @@ impl Storage {
     }
 
     pub(crate) fn list_conflicts(&self) -> Result<Vec<ConflictDto>, StorageError> {
+        Ok(self
+            .conflict_rows()?
+            .into_iter()
+            .filter(|item| {
+                [&item.current_path, &item.incoming_path]
+                    .into_iter()
+                    .flatten()
+                    .all(|path| self.path_is_visible(path))
+            })
+            .collect())
+    }
+
+    fn conflict_rows(&self) -> Result<Vec<ConflictDto>, StorageError> {
         let db_err = |e| database_error("conflicts", None, e);
         let mut stmt = self
             .connection
@@ -319,6 +374,13 @@ impl Storage {
             || incoming_text.is_empty()
         {
             return Err("请填写冲突主题以及双方主张内容".into());
+        }
+        if current_path
+            .into_iter()
+            .chain(incoming_path)
+            .any(|path| !self.path_is_visible(path))
+        {
+            return Err("冲突涉及已排除的资料".into());
         }
         let id: String = self
             .connection
@@ -423,6 +485,30 @@ impl Storage {
         }
         let note = resolution_note.map(str::trim).filter(|s| !s.is_empty());
         let db_err = |e| database_error("conflict", Some(id), e);
+        let previous = self.load_conflict(id).map_err(|detail| {
+            error(
+                "INVALID_INPUT",
+                "conflict",
+                Some(id),
+                false,
+                "找不到可处理的冲突记录",
+                detail,
+            )
+        })?;
+        if [&previous.current_path, &previous.incoming_path]
+            .into_iter()
+            .flatten()
+            .any(|path| !self.path_is_visible(path))
+        {
+            return Err(error(
+                "INVALID_INPUT",
+                "conflict",
+                Some(id),
+                false,
+                "冲突涉及已排除的资料",
+                "",
+            ));
+        }
         let updated = self
             .connection
             .execute(
@@ -523,7 +609,7 @@ impl Storage {
                 )
             })?;
 
-        let all_conflicts = self.list_conflicts()?;
+        let all_conflicts = self.conflict_rows()?;
         let mut stmt = self
             .connection
             .prepare(
@@ -564,7 +650,12 @@ impl Storage {
                 })
             })
             .map_err(db_err)?;
-        let messages = rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?;
+        let messages = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?
+            .into_iter()
+            .filter(|message| self.chat_message_allowed(message))
+            .collect();
         Ok(ConversationDetailDto {
             conversation,
             messages,
@@ -588,16 +679,8 @@ impl Storage {
         let (conv_id, title, history) = if let Some(cid) = conversation_id.filter(|s| !s.is_empty())
         {
             let detail = self.get_conversation(cid)?;
-            let history: Vec<Value> = detail
-                .messages
-                .iter()
-                .rev()
-                .take(MAX_HISTORY_TURNS)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .map(|m| json!({"role": m.role, "content": m.content}))
-                .collect();
+            let skip = detail.messages.len().saturating_sub(MAX_HISTORY_TURNS);
+            let history = detail.messages.into_iter().skip(skip).collect();
             (detail.conversation.id, detail.conversation.title, history)
         } else {
             let id: String = self
@@ -673,7 +756,11 @@ impl Storage {
                 stmt.query_map(params![variants, MAX_CANDIDATES], map_row)
             };
             if let Ok(iter) = mapped {
-                rows_data = iter.flatten().take(MAX_LOCAL_CITATIONS).collect();
+                rows_data = iter
+                    .flatten()
+                    .filter(|(path, _, _)| self.allows_model_source(path))
+                    .take(MAX_LOCAL_CITATIONS)
+                    .collect();
             }
         }
 
@@ -708,6 +795,7 @@ impl Storage {
         let lower_query = query.to_ascii_lowercase();
         all.into_iter()
             .filter(|c| matches!(c.status.as_str(), "open" | "keep_both"))
+            .filter(|c| self.chat_conflict_allowed(c))
             .filter(|c| {
                 let path_hit = citations.iter().any(|cite| {
                     let cite_phys = physical_path(&cite.path);
@@ -738,6 +826,28 @@ impl Storage {
         user_text: &str,
         assistant_text: &str,
     ) -> Result<ChatTurnDto, StorageError> {
+        if prepared
+            .citations
+            .iter()
+            .any(|cite| !self.chat_citation_allowed(cite))
+            || prepared
+                .related_conflicts
+                .iter()
+                .any(|item| !self.chat_conflict_allowed(item))
+            || prepared
+                .history
+                .iter()
+                .any(|message| !self.chat_message_allowed(message))
+        {
+            return Err(error(
+                "VERSION_CONFLICT",
+                "chat",
+                None,
+                true,
+                "对话资料的目录权限已变更，请重新提问",
+                "",
+            ));
+        }
         let db_err = |e| database_error("chat", Some(&prepared.conversation_id), e);
         let tx = self
             .connection
@@ -990,6 +1100,18 @@ mod tests {
             body
         );
 
+        assert!(
+            storage
+                .prepare_chat_turn(None, "旧笔记兼容")
+                .unwrap()
+                .citations
+                .is_empty()
+        );
+        let id = storage.ensure_note_for_source(legacy).unwrap();
+        storage
+            .connection
+            .execute("UPDATE notes SET draft_id = 'legacy' WHERE id = ?1", [id])
+            .unwrap();
         let mut prepared = storage.prepare_chat_turn(None, "旧笔记兼容").unwrap();
         prepared.add_openviking_recall(Ok(Some((
             DAILY_PREFIX.into(),
@@ -1010,18 +1132,19 @@ mod tests {
     #[test]
     fn conflicts_support_git_three_way_decisions_and_tolerate_corrupt_rows() {
         let dir = TestDir::new();
-        fs::write(dir.0.join("Wiki.md"), "# 方案规范\n").unwrap();
+        fs::create_dir(dir.0.join("wiki")).unwrap();
+        fs::write(dir.0.join("wiki/Wiki.md"), "# 方案规范\n").unwrap();
         let mut storage = Storage::open(&dir.0, Path::new("."), ".state").unwrap();
-        storage.map_wiki_target("wiki", "Wiki.md").unwrap();
+        storage.map_wiki_target("wiki", "wiki/Wiki.md").unwrap();
 
         let created = storage
             .create_conflict(
                 "缓存策略选型",
                 Some("现有观点"),
-                Some("a.md"),
+                Some("wiki/a.md"),
                 "先只用本地 SQLite",
                 Some("新记录"),
-                Some("b.md"),
+                Some("wiki/b.md"),
                 "接入混合索引与定时刷盘",
             )
             .unwrap();
@@ -1033,7 +1156,7 @@ mod tests {
                 &created.id,
                 "accept_incoming",
                 Some("经评审采用新方案"),
-                Some("Wiki.md"),
+                Some("wiki/Wiki.md"),
             )
             .unwrap();
         assert_eq!(accepted.status, "accept_incoming");
@@ -1044,10 +1167,10 @@ mod tests {
             .create_conflict(
                 "离线同步模式",
                 None,
-                Some("a.md"),
+                Some("wiki/a.md"),
                 "仅手动补推",
                 None,
-                Some("b.md"),
+                Some("wiki/b.md"),
                 "联网自动重试补推",
             )
             .unwrap();
@@ -1071,7 +1194,11 @@ mod tests {
         let conflicts = storage.list_conflicts().unwrap();
         assert_eq!(conflicts.len(), 2);
 
-        fs::write(dir.0.join("a.md"), "# 离线同步说明\n当前先支持手动补推。").unwrap();
+        fs::write(
+            dir.0.join("wiki/a.md"),
+            "# 离线同步说明\n当前先支持手动补推。",
+        )
+        .unwrap();
         storage
             .search_reader()
             .unwrap()
@@ -1101,8 +1228,9 @@ mod tests {
         let dir = TestDir::new();
         let a = "# 架构决策 A\n采用本地 SQLite WAL 与增量索引。";
         let b = "# 架构决策 B\n保持单连接直写并全量扫描。";
-        fs::write(dir.0.join("a.md"), a).unwrap();
-        fs::write(dir.0.join("b.md"), b).unwrap();
+        fs::create_dir(dir.0.join("wiki")).unwrap();
+        fs::write(dir.0.join("wiki/a.md"), a).unwrap();
+        fs::write(dir.0.join("wiki/b.md"), b).unwrap();
         let storage = Storage::open(&dir.0, Path::new("."), ".state").unwrap();
         storage
             .search_reader()
@@ -1144,8 +1272,8 @@ mod tests {
             "judgment": "选用 WAL + 增量索引",
             "reason": "并发读写不阻塞",
             "members": [
-                {"claimId": "c1", "text": "采用本地 SQLite WAL", "source": {"id": "s1", "path": "a.md", "revision": "r1"}},
-                {"claimId": "c2", "text": "保持单连接全量扫描", "source": {"id": "s2", "path": "b.md", "revision": "r2"}}
+                {"claimId": "c1", "text": "采用本地 SQLite WAL", "source": {"id": "s1", "path": "wiki/a.md", "revision": "r1"}},
+                {"claimId": "c2", "text": "保持单连接全量扫描", "source": {"id": "s2", "path": "wiki/b.md", "revision": "r2"}}
             ]
         })
         .to_string();
@@ -1171,7 +1299,7 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].0, "a.md");
+        assert_eq!(hits[0].0, "wiki/a.md");
 
         let conflicts = migrated.list_conflicts().unwrap();
         assert_eq!(conflicts.len(), 1);

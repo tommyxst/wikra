@@ -53,6 +53,7 @@ const emit = defineEmits<{
   reloadDoc: [path: string]
   dismissExternal: []
   toggleTask: [task: DocTaskItem]
+  dirtyChange: [payload: { path: string; dirty: boolean; draft: string }]
   toast: [message: string]
 }>()
 
@@ -65,6 +66,7 @@ const saveError = ref<UiError | null>(null)
 const versionConflict = ref(false)
 
 const curtainOn = computed(() => Boolean(props.doc && props.recallCurtainPagePath === props.doc.path))
+const isHumanDoc = computed(() => props.doc?.zone === 'human')
 const parsedBody = computed(() => (props.doc ? parseWikiBodyForView(props.doc.body) : null))
 const isFullWidth = computed(() => props.docWidth === 'full')
 
@@ -359,6 +361,7 @@ watch(
     versionConflict.value = false
     sourceDraft.value = props.doc?.body ?? ''
     dirty.value = false
+    emit('dirtyChange', { path: props.doc?.path ?? '', dirty: false, draft: sourceDraft.value })
     citationCtxCache.value = {}
     closeDisambig()
     closeCiteHoverImmediately()
@@ -375,6 +378,7 @@ watch(
       sourceDraft.value = props.doc.body
       dirty.value = false
       versionConflict.value = false
+      emit('dirtyChange', { path: props.doc.path, dirty: false, draft: sourceDraft.value })
     }
   },
 )
@@ -389,7 +393,21 @@ watch(
 function onSourceUpdate(val: string) {
   sourceDraft.value = val
   dirty.value = props.doc ? val !== props.doc.body : false
+  if (props.doc) {
+    emit('dirtyChange', { path: props.doc.path, dirty: dirty.value, draft: val })
+  }
   if (saveError.value) saveError.value = null
+}
+
+async function copyDocBody() {
+  if (!props.doc) return
+  const text = props.editorMode === 'source' ? sourceDraft.value : props.doc.body
+  try {
+    await navigator.clipboard.writeText(text)
+    emit('toast', '已复制当前文档正文')
+  } catch {
+    emit('toast', '无法访问剪贴板，请手动选中复制')
+  }
 }
 
 async function saveSource() {
@@ -407,6 +425,7 @@ async function saveSource() {
     )
     dirty.value = false
     sourceDraft.value = updated.body
+    emit('dirtyChange', { path: updated.path, dirty: false, draft: updated.body })
     emit('documentSaved', updated)
   } catch (err) {
     const parsed = parseAppError(err)
@@ -426,6 +445,7 @@ function discardSource() {
   dirty.value = false
   saveError.value = null
   versionConflict.value = false
+  emit('dirtyChange', { path: props.doc.path, dirty: false, draft: sourceDraft.value })
 }
 
 function reloadFromDisk() {
@@ -433,6 +453,7 @@ function reloadFromDisk() {
   dirty.value = false
   versionConflict.value = false
   saveError.value = null
+  emit('dirtyChange', { path: props.doc.path, dirty: false, draft: props.doc.body })
   emit('reloadDoc', props.doc.path)
 }
 
@@ -561,13 +582,22 @@ onUnmounted(() => {
               <span>{{ isFullWidth ? '适读宽' : '铺满宽' }}</span>
             </button>
             <button
+              v-if="!isHumanDoc"
               type="button"
               class="btn quiet sm"
               title="遮住正文用自己的话复述一遍"
               @click="emit('startTeachback', doc.path)"
             >让我讲一遍</button>
             <button
-              v-if="showLintBadge"
+              type="button"
+              class="btn quiet sm"
+              title="复制当前文档正文（配置异常态也可随时复制）"
+              @click="copyDocBody"
+            >
+              <UiIcon name="copy" size="sm" /> 复制正文
+            </button>
+            <button
+              v-if="showLintBadge && !isHumanDoc"
               type="button"
               class="lint-toolbar-badge"
               :class="lintErrorCount > 0 ? 'error' : 'warn'"
@@ -652,9 +682,10 @@ onUnmounted(() => {
             <template v-else>
               <div class="props-summary-bar">
                 <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
-                  <span class="pill" :class="{ accent: doc.wikraCore }">{{ doc.typeLabel }}</span>
+                  <span v-if="isHumanDoc" class="pill info">人工文档 · 仅本地浏览</span>
+                  <span v-else class="pill" :class="{ accent: doc.wikraCore }">{{ doc.typeLabel }}</span>
                   <span v-for="t in doc.tags" :key="t" class="pill">#{{ t }}</span>
-                  <span style="color:var(--muted);">参考了 {{ doc.citations.length }} 处原文</span>
+                  <span v-if="!isHumanDoc" style="color:var(--muted);">参考了 {{ doc.citations.length }} 处原文</span>
                 </div>
                 <button
                   type="button"
@@ -673,9 +704,13 @@ onUnmounted(() => {
                     <span class="fm-key">页面状态</span>
                     <div class="fm-val">{{ doc.status }}</div>
                   </template>
-                  <span class="fm-key">AI 更新规则</span>
+                  <span class="fm-key">目录角色</span>
                   <div class="fm-val">
-                    {{ doc.wikraCore ? '核心页：涉及结论变化时先请你确认' : '常规页：后台自动补充，随时可撤销' }}
+                    {{ isHumanDoc
+                      ? '人工保留目录：仅本地浏览与手动编辑，AI 不会自动改写，外部 Agent 不可见'
+                      : doc.wikraCore
+                        ? '核心知识页：涉及结论变化时先请你确认'
+                        : '常规知识页：后台自动补充，随时可撤销' }}
                   </div>
                 </div>
               </section>

@@ -33,6 +33,9 @@ import type {
   McpTestResult,
   MemoryConfig,
   MemoryItem,
+  MetadataBackfillApplyResult,
+  MetadataBackfillPreview,
+  MetadataBackfillSelection,
   ModelConfig,
   NoteDetail,
   NoteSummary,
@@ -47,6 +50,9 @@ import type {
   TaskList,
   TeachbackTurn,
   ThemeName,
+  VaultConfig,
+  VaultConfigState,
+  VaultMappingScan,
   WikiDocument,
   WikilinkCandidate,
   WikilinkResolution,
@@ -211,7 +217,22 @@ export const api = {
   dismissGraphGap: (session: string, gapId: string) =>
     invoke<void>('dismiss_graph_gap', { session, gapId }),
 
-  pickWorkspaceFolder: (kind: 'root' | 'capture' | 'raw', root: string, captureDir: string) =>
+  // P0.5 Vault Directory Mapping & In-Place Metadata Backfill
+  getVaultConfig: (session: string) =>
+    invoke<VaultConfigState>('get_vault_config', { session }),
+  scanVaultMapping: (session: string, draftExcludes: string[], inspectDirs?: string[]) =>
+    invoke<VaultMappingScan>('scan_vault_mapping', { session, draftExcludes, inspectDirs }),
+  saveVaultConfig: (session: string, expectedRevision: string, config: VaultConfig) =>
+    invoke<VaultConfigState>('save_vault_config', { session, expectedRevision, config }),
+  previewVaultMetadata: (session: string, scope?: string) =>
+    invoke<MetadataBackfillPreview>('preview_vault_metadata', { session, scope }),
+  applyVaultMetadata: (
+    session: string,
+    configRevision: string,
+    selections: MetadataBackfillSelection[],
+  ) => invoke<MetadataBackfillApplyResult>('apply_vault_metadata', { session, configRevision, selections }),
+
+  pickWorkspaceFolder: (kind: 'root' | 'capture' | 'raw' | 'subdir', root: string, captureDir: string) =>
     invoke<string | null>('pick_workspace_folder', { kind, root, captureDir }),
   updateWorkspaceDirs: (session: string, rawDir: string, captureDir?: string) =>
     invoke<OpenedWorkspace>('update_workspace_dirs', { session, rawDir, captureDir }),

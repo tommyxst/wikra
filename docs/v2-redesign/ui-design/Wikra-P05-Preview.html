@@ -1,0 +1,3410 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wikra P0.5 增量交互高保真原型</title>
+  <style>
+    /* ========================================================================
+       Offline Local Fonts (Graceful fallback to Windows UI & Mono fonts)
+       Zero CDN, zero external links, zero decorative gradients, zero emoji.
+       ======================================================================== */
+    @font-face {
+      font-family: "Hanken Grotesk";
+      src: url("./fonts/hanken-grotesk.woff2") format("woff2");
+      font-weight: 400 700;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: "JetBrains Mono";
+      src: url("./fonts/jetbrains-mono.woff2") format("woff2");
+      font-weight: 400 600;
+      font-display: swap;
+    }
+
+    /* ========================================================================
+       Wikra Rev.3 Dual Theme Tokens (100% synced with src/ui.css)
+       ======================================================================== */
+    :root,
+    body[data-theme="slate"] {
+      color-scheme: dark;
+      --font-ui: "Hanken Grotesk", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      --font-mono: "JetBrains Mono", Consolas, "Microsoft YaHei UI", monospace;
+      --canvas: #111316;
+      --inset: #0c0e11;
+      --surface: #1a1c1f;
+      --surface-raised: #202226;
+      --surface-active: #282a2f;
+      --line-subtle: #272930;
+      --line: #3c3a46;
+      --line-strong: #565363;
+      --text: #e2e2e6;
+      --text-secondary: #cac4d5;
+      --muted: #938e9e;
+      --accent: #cbbeff;
+      --accent-soft: oklch(0.84 0.08 292 / 0.12);
+      --accent-border: oklch(0.84 0.08 292 / 0.38);
+      --accent-ink: #24096a;
+      --success: #6ddc9e;
+      --success-soft: oklch(0.82 0.11 158 / 0.11);
+      --warning: #e7c276;
+      --warning-soft: oklch(0.83 0.1 82 / 0.12);
+      --error: #ffb4ab;
+      --error-soft: oklch(0.81 0.1 24 / 0.12);
+      --info: #8ecae6;
+      --info-soft: oklch(0.82 0.07 226 / 0.12);
+      --highlight-bg: oklch(0.84 0.08 292 / 0.14);
+      --shadow-float: 0 22px 54px rgba(0, 0, 0, 0.56);
+      --shadow-sm: 0 4px 14px rgba(0, 0, 0, 0.28);
+      --rail-w: 56px;
+      --left-w: 236px;
+    }
+
+    body[data-theme="paper"] {
+      color-scheme: light;
+      --canvas: #f5f3ee;
+      --inset: #eae6dd;
+      --surface: #ffffff;
+      --surface-raised: #faf8f4;
+      --surface-active: #ece8df;
+      --line-subtle: #e4dfd4;
+      --line: #cfc9bc;
+      --line-strong: #a9a293;
+      --text: #1c1b18;
+      --text-secondary: #4a473f;
+      --muted: #767166;
+      --accent: #4c3fd1;
+      --accent-soft: oklch(0.49 0.19 275 / 0.08);
+      --accent-border: oklch(0.49 0.19 275 / 0.32);
+      --accent-ink: #ffffff;
+      --success: #1b7a4b;
+      --success-soft: oklch(0.5 0.12 155 / 0.09);
+      --warning: #96620c;
+      --warning-soft: oklch(0.57 0.12 76 / 0.1);
+      --error: #b8372b;
+      --error-soft: oklch(0.51 0.16 27 / 0.09);
+      --info: #1d6487;
+      --info-soft: oklch(0.49 0.09 230 / 0.09);
+      --highlight-bg: oklch(0.49 0.19 275 / 0.1);
+      --shadow-float: 0 20px 50px rgba(24, 22, 18, 0.16);
+      --shadow-sm: 0 2px 10px rgba(24, 22, 18, 0.07);
+    }
+
+    /* ========================================================================
+       Base Reset & Core Components
+       ======================================================================== */
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      overflow: hidden;
+      background: var(--canvas);
+      color: var(--text);
+      font-family: var(--font-ui);
+      font-size: 13px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+    body { display: flex; flex-direction: column; height: 100dvh; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    code, kbd, pre, .mono { font-family: var(--font-mono); }
+    h1, h2, h3, h4, p { margin: 0; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    ::-webkit-scrollbar { width: 7px; height: 7px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--line); border-radius: 99px; }
+    ::-webkit-scrollbar-thumb:hover { background: var(--line-strong); }
+
+    .ui-icon { width: 15px; height: 15px; display: inline-block; flex: none; vertical-align: middle; }
+    .ui-icon.sm { width: 13px; height: 13px; }
+    .ui-icon.lg { width: 17px; height: 17px; }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 5px 11px;
+      min-height: 30px;
+      border-radius: 5px;
+      border: 1px solid var(--line);
+      background: var(--surface-raised);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: border-color 0.14s ease, background 0.14s ease;
+    }
+    .btn:hover:not(:disabled) { border-color: var(--line-strong); background: var(--surface-active); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 650; }
+    .btn.primary:hover:not(:disabled) { filter: brightness(1.06); }
+    .btn.quiet { background: transparent; border-color: transparent; color: var(--text-secondary); }
+    .btn.quiet:hover:not(:disabled) { background: var(--surface-active); color: var(--text); }
+    .btn.active-toggle { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); font-weight: 600; }
+    .btn.danger-outline { border-color: var(--error); color: var(--error); background: var(--error-soft); font-weight: 600; }
+    .btn.danger-outline:hover:not(:disabled) { filter: brightness(1.06); }
+    .btn.sm { min-height: 26px; padding: 3px 9px; font-size: 12px; }
+    .btn.xs { min-height: 22px; padding: 2px 7px; font-size: 11.5px; }
+
+    .icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 24px;
+      height: 24px;
+      border-radius: 5px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      flex: none;
+    }
+    .icon-btn:hover:not(:disabled) { background: var(--surface-active); color: var(--text); }
+    .icon-btn:disabled { opacity: 0.3; cursor: not-allowed; }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--line-subtle);
+      background: var(--surface-raised);
+      color: var(--text-secondary);
+      font-size: 11px;
+      font-weight: 550;
+      line-height: 1.4;
+      white-space: nowrap;
+      flex: none;
+    }
+    .pill.accent { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
+    .pill.success { background: var(--success-soft); border-color: transparent; color: var(--success); }
+    .pill.warning { background: var(--warning-soft); border-color: transparent; color: var(--warning); }
+    .pill.error { background: var(--error-soft); border-color: transparent; color: var(--error); }
+    .pill.info { background: var(--info-soft); border-color: transparent; color: var(--info); }
+
+    .hint { font-size: 12px; color: var(--muted); }
+    .row-flex { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+
+    .notice {
+      padding: 9px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--line-subtle);
+      background: var(--surface);
+      font-size: 12px;
+      color: var(--text-secondary);
+      line-height: 1.55;
+    }
+    .notice.accent { border-color: var(--accent-border); background: var(--accent-soft); color: var(--text); }
+    .notice.info { border-color: var(--line); background: var(--info-soft); color: var(--text); }
+    .notice.warning { border-color: var(--warning); background: var(--warning-soft); color: var(--text); }
+    .notice.error { border-color: var(--error); background: var(--error-soft); color: var(--text); }
+    .notice.success { border-color: transparent; background: var(--success-soft); color: var(--success); }
+
+    .segmented {
+      display: inline-flex;
+      gap: 2px;
+      padding: 3px;
+      border-radius: 6px;
+      background: var(--inset);
+      border: 1px solid var(--line-subtle);
+    }
+    .segmented button {
+      flex: 1;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      padding: 4px 8px;
+      font-size: 11.5px;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .segmented button:hover:not(:disabled) { color: var(--text); }
+    .segmented button.active { background: var(--surface-active); color: var(--text); font-weight: 600; }
+
+    /* ========================================================================
+       Prototype Review Header & Viewport Switcher
+       ======================================================================== */
+    .proto-bar {
+      flex: none;
+      min-height: 46px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 14px;
+      background: var(--inset);
+      border-bottom: 1px solid var(--line-subtle);
+      flex-wrap: wrap;
+    }
+    .proto-bar-left { display: flex; align-items: center; gap: 8px; flex: none; }
+    .proto-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .proto-tabs {
+      display: flex;
+      align-items: center;
+      gap: 3px;
+      padding: 3px;
+      border-radius: 6px;
+      border: 1px solid var(--line-subtle);
+      background: var(--surface);
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .proto-tabs::-webkit-scrollbar { display: none; }
+    .proto-tab {
+      border: 1px solid transparent;
+      border-radius: 4px;
+      padding: 4px 10px;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 550;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .proto-tab:hover { color: var(--text); background: var(--surface-raised); }
+    .proto-tab.active {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent);
+      font-weight: 620;
+    }
+    .proto-bar-right { display: flex; align-items: center; gap: 6px; flex: none; }
+
+    .viewport-host {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      align-items: stretch;
+      justify-content: center;
+      background: var(--inset);
+      overflow: auto;
+    }
+    .viewport-host.narrow-mode { padding: 14px; align-items: flex-start; }
+    .app-frame {
+      width: 100%;
+      height: 100%;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--canvas);
+      overflow: hidden;
+      container-type: inline-size;
+      container-name: frame;
+    }
+    .viewport-host.narrow-mode .app-frame {
+      width: 1100px;
+      height: 700px;
+      flex: none;
+      border-radius: 10px;
+      border: 1px solid var(--line-strong);
+      box-shadow: var(--shadow-float);
+    }
+
+    .demo-subbar {
+      flex: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      flex-wrap: wrap;
+      padding: 6px 14px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--line-subtle);
+      font-size: 12px;
+    }
+    .demo-subbar-label { font-size: 11px; font-weight: 650; color: var(--muted); white-space: nowrap; }
+    .demo-chip {
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      padding: 3px 8px;
+      background: var(--surface-raised);
+      color: var(--text-secondary);
+      font-size: 11.5px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .demo-chip:hover { border-color: var(--line-strong); color: var(--text); }
+    .demo-chip.active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); font-weight: 600; }
+
+    /* ========================================================================
+       Scene 1: WorkbenchShell + Non-Blocking Vault Strips
+       ======================================================================== */
+    .wb-shell { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--canvas); overflow: hidden; }
+    .wb-topbar {
+      flex: none;
+      height: 40px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 0 12px;
+      background: var(--inset);
+      border-bottom: 1px solid var(--line-subtle);
+    }
+    .brand-glyph {
+      width: 22px;
+      height: 22px;
+      border-radius: 5px;
+      border: 1px solid var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--accent);
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 12px;
+      flex: none;
+    }
+    .vault-chip {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      padding: 2px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--line-subtle);
+      background: var(--surface);
+      white-space: nowrap;
+    }
+    .wb-search {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      height: 26px;
+      padding: 0 9px;
+      width: clamp(180px, 28%, 340px);
+      border-radius: 5px;
+      border: 1px solid var(--line-subtle);
+      background: var(--surface);
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .vault-status-strip {
+      flex: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      flex-wrap: wrap;
+      padding: 7px 14px;
+      font-size: 12px;
+      line-height: 1.5;
+      border-bottom: 1px solid var(--line-subtle);
+    }
+    .vault-status-strip.sidecar { background: var(--info-soft); color: var(--text); }
+    .vault-status-strip.corrupt { background: var(--error-soft); border-bottom-color: var(--error); color: var(--text); }
+    .vault-strip-main { display: flex; align-items: flex-start; gap: 8px; flex: 1 1 320px; min-width: 0; }
+    .vault-strip-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: none; }
+
+    .wb-body { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+    .nav-rail {
+      width: var(--rail-w);
+      flex: none;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 6px;
+      background: var(--inset);
+      border-right: 1px solid var(--line-subtle);
+    }
+    .nav-group { display: flex; flex-direction: column; align-items: center; gap: 6px; width: 100%; }
+    .nav-item {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      width: 44px;
+      height: 44px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .nav-item span { font-size: 10px; line-height: 1; }
+    .nav-item:hover { background: var(--surface); color: var(--text); }
+    .nav-item.active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
+
+    .wb-stage { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+    .doc-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 7px 16px;
+      border-bottom: 1px solid var(--line-subtle);
+      background: var(--canvas);
+      flex: none;
+    }
+    .doc-scroll { flex: 1; overflow-y: auto; padding: 20px 28px 36px; }
+    .doc-paper { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+    .doc-paper h1 { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+    .doc-paper p { font-size: 14px; line-height: 1.75; color: var(--text-secondary); }
+    .doc-paper pre {
+      margin: 0;
+      padding: 10px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--line-subtle);
+      background: var(--inset);
+      font-size: 12px;
+      overflow-x: auto;
+      color: var(--text);
+    }
+    .wb-statusbar {
+      flex: none;
+      height: 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 12px;
+      background: var(--inset);
+      border-top: 1px solid var(--line-subtle);
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .status-dot { width: 7px; height: 7px; border-radius: 99px; display: inline-block; margin-right: 4px; background: var(--success); }
+    .status-dot.off { background: var(--muted); }
+    .status-dot.err { background: var(--error); }
+
+    /* ========================================================================
+       Left Sidebar Directory Tree (Shared by Scene 1 & Scene 4)
+       ======================================================================== */
+    .left-pane {
+      width: var(--left-w);
+      flex: none;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+      background: var(--surface);
+      border-right: 1px solid var(--line-subtle);
+    }
+    .pane-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      padding: 7px 6px 7px 7px;
+      border-bottom: 1px solid var(--line-subtle);
+      flex: none;
+    }
+    .pane-header .segmented { flex: 1; min-width: 0; padding: 2px; }
+    .pane-header .segmented button { padding: 3px 3px; font-size: 11px; }
+    .pane-header-actions { display: flex; align-items: center; gap: 1px; flex: none; }
+    .tree-toolbar { display: flex; align-items: center; gap: 4px; padding: 6px 7px; border-bottom: 1px solid var(--line-subtle); flex: none; }
+    .tree-filter-box {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      height: 25px;
+      padding: 0 6px;
+      border-radius: 5px;
+      border: 1px solid var(--line-subtle);
+      background: var(--inset);
+      color: var(--muted);
+    }
+    .tree-filter-box input { flex: 1; min-width: 0; border: none; background: transparent; outline: none; color: var(--text); font-size: 11.5px; }
+    .tree-sort-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      height: 25px;
+      padding: 0 6px;
+      border-radius: 5px;
+      border: 1px solid var(--line-subtle);
+      background: var(--inset);
+      color: var(--muted);
+      font-size: 11px;
+      cursor: pointer;
+      white-space: nowrap;
+      flex: none;
+    }
+    .tree-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 6px 5px 14px; }
+    .tree-section { margin-bottom: 10px; }
+    .tree-section-head {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 6px;
+      border: none;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 650;
+      text-align: left;
+      cursor: pointer;
+      overflow: hidden;
+    }
+    .tree-section-head:hover { background: var(--surface-raised); color: var(--text-secondary); }
+    .tree-section-title { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .tree-section-count { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); flex: none; white-space: nowrap; }
+    .tree-list { display: flex; flex-direction: column; gap: 1px; margin-top: 2px; }
+    .tree-row {
+      position: relative;
+      width: 100%;
+      min-width: 0;
+      height: 28px;
+      min-height: 28px;
+      padding-right: 6px;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 12px;
+      text-align: left;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+      overflow: hidden;
+    }
+    .tree-row:hover { background: var(--surface-raised); color: var(--text); }
+    .tree-row.tree-file { color: var(--text); }
+    .tree-row.active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--text); font-weight: 600; }
+    .tree-guide { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line-subtle); pointer-events: none; opacity: 0.75; }
+    .tree-label { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.3; }
+    .tree-count { font-family: var(--font-mono); font-size: 10px; color: var(--muted); flex: none; white-space: nowrap; }
+    .tree-tag-human {
+      padding: 0 4px;
+      border-radius: 3px;
+      border: 1px solid var(--line-subtle);
+      background: transparent;
+      color: var(--muted);
+      font-size: 10px;
+      font-weight: 500;
+      line-height: 1.45;
+      white-space: nowrap;
+      flex: none;
+    }
+    .tree-tag-clip {
+      padding: 0 4px;
+      border-radius: 3px;
+      border: 1px solid var(--line-subtle);
+      background: var(--surface-raised);
+      color: var(--muted);
+      font-size: 10px;
+      line-height: 1.45;
+      white-space: nowrap;
+      flex: none;
+    }
+
+    /* ========================================================================
+       Modal Stage Container (Fixed Head & Foot + Internal Scroll — B4)
+       ======================================================================== */
+    .modal-stage-bg {
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+      padding: 0 18px;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      background: var(--canvas);
+    }
+    .modal-card {
+      width: min(960px, 100%);
+      max-height: calc(100% - 24px);
+      border-radius: 10px;
+      border: 1px solid var(--line-strong);
+      background: var(--surface);
+      box-shadow: var(--shadow-float);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      container-type: inline-size;
+      container-name: p05modal;
+    }
+    .modal-card.wide { width: min(1000px, 100%); }
+    .modal-head {
+      flex: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 11px 16px;
+      background: var(--inset);
+      border-bottom: 1px solid var(--line-subtle);
+    }
+    .modal-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 15px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 13px;
+    }
+    .modal-body > * {
+      flex-shrink: 0;
+    }
+    .modal-foot {
+      flex: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 10px 16px;
+      background: var(--inset);
+      border-top: 1px solid var(--line-subtle);
+    }
+
+    /* ========================================================================
+       Scene 2: VaultMappingModal & Settings Card 5
+       ======================================================================== */
+    .step-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 10px 12px;
+      border-radius: 7px;
+      border: 1px solid var(--line-subtle);
+      background: var(--canvas);
+    }
+    .step-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 20px;
+      height: 20px;
+      border-radius: 99px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      flex: none;
+    }
+
+    .dir-table {
+      display: flex;
+      flex-direction: column;
+      flex: none;
+      border-radius: 7px;
+      border: 1px solid var(--line-subtle);
+      background: var(--canvas);
+      overflow: hidden;
+    }
+    .dir-row {
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--line-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .dir-row:last-child { border-bottom: none; }
+    .dir-row.is-child { padding-left: 34px; background: var(--inset); }
+    .dir-row.is-excluded { opacity: 0.72; }
+    .dir-row.has-conflict { background: var(--error-soft); border-left: 3px solid var(--error); }
+    .dir-row-top { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
+    .dir-row-id { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1 1 240px; flex-wrap: wrap; }
+    .dir-path { font-family: var(--font-mono); font-size: 12.5px; font-weight: 600; color: var(--text); word-break: break-all; }
+    .dir-row-sub { display: flex; align-items: center; gap: 6px 8px; flex-wrap: wrap; padding-left: 22px; font-size: 11.5px; color: var(--muted); }
+    .dir-row.is-child .dir-row-sub { padding-left: 18px; }
+
+    .role-seg {
+      display: inline-flex;
+      gap: 2px;
+      padding: 2px;
+      border-radius: 6px;
+      background: var(--inset);
+      border: 1px solid var(--line-subtle);
+      flex: none;
+    }
+    .role-seg button {
+      border: 1px solid transparent;
+      border-radius: 4px;
+      padding: 3px 9px;
+      font-size: 11.5px;
+      font-weight: 500;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .role-seg button:hover:not(:disabled) { color: var(--text); background: var(--surface-raised); }
+    .role-seg button:disabled { opacity: 0.32; cursor: not-allowed; }
+    .role-seg button.active-exclude { background: var(--error-soft); border-color: var(--error); color: var(--error); font-weight: 620; }
+    .role-seg button.active-raw { background: var(--info-soft); border-color: var(--info); color: var(--info); font-weight: 620; }
+    .role-seg button.active-wiki { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); font-weight: 650; }
+    .role-seg button.active-human { background: var(--surface-active); border-color: var(--line); color: var(--text); font-weight: 600; }
+
+    .d2-list { display: flex; flex-direction: column; gap: 6px; margin-top: 7px; }
+    .d2-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 6px 9px;
+      border-radius: 5px;
+      background: var(--surface);
+      border: 1px solid var(--line-subtle);
+    }
+
+    .section-box {
+      padding: 13px 15px;
+      border-radius: 7px;
+      border: 1px solid var(--line-subtle);
+      background: var(--canvas);
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+    .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px 14px; }
+    @container p05modal (max-width: 720px) { .form-grid { grid-template-columns: 1fr; } }
+    .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+    .field.full { grid-column: 1 / -1; }
+    .field label {
+      font-size: 12px;
+      color: var(--text-secondary);
+      font-weight: 560;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .field input[type="text"] {
+      width: 100%;
+      padding: 6px 9px;
+      border-radius: 5px;
+      border: 1px solid var(--line);
+      background: var(--inset);
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+    .field input[type="text"]:focus { border-color: var(--accent-border); outline: none; }
+    .field input[type="text"].invalid { border-color: var(--error); background: var(--error-soft); }
+    .field-err { font-size: 11.5px; color: var(--error); }
+    .field-help { font-size: 11.5px; color: var(--muted); }
+
+    .extra-types-box {
+      padding: 10px 12px;
+      border-radius: 6px;
+      border: 1px dashed var(--line);
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .preview-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    @container p05modal (max-width: 720px) { .preview-grid { grid-template-columns: 1fr; } }
+    .preview-cell {
+      padding: 10px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--line-subtle);
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 0;
+    }
+    .preview-cell-title { font-size: 11.5px; font-weight: 650; color: var(--muted); }
+    .preview-chips { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+    .path-chip {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--line-subtle);
+      background: var(--inset);
+      color: var(--text);
+      word-break: break-all;
+    }
+    .path-chip.wiki { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); }
+    .path-chip.raw { border-color: transparent; background: var(--info-soft); color: var(--info); }
+    .path-chip.exclude { border-color: transparent; background: var(--error-soft); color: var(--error); }
+
+    /* ========================================================================
+       Scene 3: MetadataBackfillModal & Sticky Frontmatter Diff (B4)
+       ======================================================================== */
+    .meta-split {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+      gap: 14px;
+      align-items: start;
+    }
+    .meta-diff-col {
+      position: sticky;
+      top: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 0;
+    }
+    @container p05modal (max-width: 820px) {
+      .meta-split { grid-template-columns: 1fr; }
+      .meta-diff-col { position: static; }
+    }
+    .meta-list-col { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .meta-item {
+      padding: 10px 11px;
+      border-radius: 6px;
+      border: 1px solid var(--line-subtle);
+      background: var(--canvas);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      cursor: pointer;
+    }
+    .meta-item:hover { border-color: var(--line-strong); }
+    .meta-item.selected { border-color: var(--accent-border); background: var(--surface-raised); }
+    .meta-item.readonly { opacity: 0.88; }
+    .meta-field-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--line);
+      background: var(--inset);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text);
+      cursor: pointer;
+    }
+    .meta-field-toggle.checked { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); }
+    .meta-field-toggle input { margin: 0; accent-color: var(--accent); cursor: pointer; }
+
+    .skip-accordion { border-radius: 6px; border: 1px solid var(--line-subtle); background: var(--canvas); overflow: hidden; }
+    .skip-head {
+      width: 100%;
+      padding: 8px 11px;
+      border: none;
+      background: var(--inset);
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 560;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+      text-align: left;
+    }
+    .skip-body { padding: 8px 11px; display: flex; flex-direction: column; gap: 7px; border-top: 1px solid var(--line-subtle); }
+    .skip-row { display: flex; flex-direction: column; gap: 2px; font-size: 11.5px; padding-bottom: 6px; border-bottom: 1px solid var(--line-subtle); }
+    .skip-row:last-child { padding-bottom: 0; border-bottom: none; }
+
+    .fm-diff-box { border-radius: 7px; border: 1px solid var(--line); background: var(--inset); overflow: hidden; display: flex; flex-direction: column; }
+    .fm-diff-head { padding: 9px 12px; background: var(--surface-raised); border-bottom: 1px solid var(--line-subtle); display: flex; flex-direction: column; gap: 6px; }
+    .fm-diff-code { padding: 8px 0; font-family: var(--font-mono); font-size: 12px; line-height: 1.68; overflow-x: auto; }
+    .fm-diff-line { display: flex; align-items: baseline; gap: 8px; padding: 1px 12px; white-space: pre-wrap; word-break: break-word; }
+    .fm-diff-line.add { background: var(--success-soft); color: var(--text); }
+    .fm-diff-line.comment { color: var(--muted); }
+    .fm-ln { width: 24px; flex: none; text-align: right; color: var(--muted); opacity: 0.7; user-select: none; }
+    .fm-sign { width: 12px; flex: none; font-weight: 700; color: var(--muted); user-select: none; }
+    .fm-diff-line.add .fm-sign { color: var(--success); }
+
+    .cs-feedback-card {
+      padding: 11px 13px;
+      border-radius: 7px;
+      border: 1px solid var(--accent-border);
+      background: var(--accent-soft);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    /* ========================================================================
+       Scene 4: 230px Narrow Sidebar Verification + Settings Card 6
+       ======================================================================== */
+    .scene4-grid {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 16px 20px 28px;
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 18px;
+      align-items: start;
+      background: var(--canvas);
+    }
+    @container frame (max-width: 860px) { .scene4-grid { grid-template-columns: 1fr; } }
+    .sidebar-lab { display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
+    .sidebar-frame {
+      border-radius: 8px;
+      border: 1px solid var(--line-strong);
+      background: var(--surface);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      height: 520px;
+      box-shadow: var(--shadow-sm);
+    }
+    .sidebar-frame .left-pane { width: 100%; flex: 1; border-right: none; }
+    .sidebar-dpi-125 { font-size: 14px; }
+    .sidebar-dpi-125 .tree-row { font-size: 13px; height: 30px; min-height: 30px; }
+    .sidebar-dpi-125 .tree-tag-human { font-size: 10.5px; }
+    .sidebar-dpi-150 { font-size: 15px; }
+    .sidebar-dpi-150 .tree-row { font-size: 14px; height: 32px; min-height: 32px; }
+    .sidebar-dpi-150 .tree-tag-human { font-size: 11px; }
+
+    .setting-card {
+      padding: 15px 16px;
+      border-radius: 8px;
+      border: 1px solid var(--line-subtle);
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+    }
+    .mcp-status-box { padding: 10px 12px; border-radius: 6px; border: 1px solid var(--line-subtle); background: var(--canvas); display: flex; flex-direction: column; gap: 8px; }
+    .mcp-code-wrap { border-radius: 6px; border: 1px solid var(--line); background: var(--inset); overflow: hidden; }
+    .mcp-code-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 6px 10px;
+      background: var(--surface-raised);
+      border-bottom: 1px solid var(--line-subtle);
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .mcp-code-pre { margin: 0; padding: 10px 12px; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.6; overflow-x: auto; white-space: pre; }
+    .raw-allow-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    @container frame (max-width: 780px) { .raw-allow-list { grid-template-columns: 1fr; } }
+    .raw-allow-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 9px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--line-subtle);
+      background: var(--canvas);
+      cursor: pointer;
+    }
+    .raw-allow-item.checked { border-color: var(--accent-border); background: var(--accent-soft); }
+    .raw-allow-item input { margin-top: 3px; accent-color: var(--accent); cursor: pointer; }
+
+    .toast-region { position: fixed; top: 56px; left: 50%; transform: translateX(-50%); z-index: 95; display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none; }
+    .toast { pointer-events: auto; padding: 8px 14px; border-radius: 6px; border: 1px solid var(--line-strong); background: var(--surface-raised); color: var(--text); font-size: 12.5px; box-shadow: var(--shadow-sm); }
+  </style>
+</head>
+<body data-theme="slate">
+  <header class="proto-bar">
+    <div class="proto-bar-left">
+      <span class="proto-tag">Wikra P0.5</span>
+      <strong style="font-size:13px;">存量库目录映射与元信息补齐原型</strong>
+    </div>
+
+    <nav class="proto-tabs" aria-label="P0.5 原型场景切换">
+      <button type="button" class="proto-tab active" data-scene="1">1. 旁挂引导与异常告警</button>
+      <button type="button" class="proto-tab" data-scene="2">2. 目录角色映射弹窗</button>
+      <button type="button" class="proto-tab" data-scene="3">3. 原位元信息体检补齐</button>
+      <button type="button" class="proto-tab" data-scene="4">4. 230px 左栏与外部共享</button>
+    </nav>
+
+    <div class="proto-bar-right">
+      <button type="button" class="btn sm" id="btn-viewport">1100×700 窄视口</button>
+      <button type="button" class="btn sm" id="btn-theme">切至浅色 Paper</button>
+    </div>
+  </header>
+
+  <main class="viewport-host" id="viewport-host">
+    <div class="app-frame" id="app-frame"></div>
+  </main>
+
+  <div class="toast-region" id="toast-region" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      // ======================================================================
+      // Inline SVG Icons (100% matching src/UiIcon.vue, zero emoji)
+      // ======================================================================
+      const ICONS = {
+        alert: 'M12 9v4m0 4h.01M10.3 3.9 2.6 17.5A1.5 1.5 0 0 0 3.9 19.7h16.2a1.5 1.5 0 0 0 1.3-2.2L13.7 3.9a1.5 1.5 0 0 0-3.4 0Z',
+        book: 'M12 6a6 6 0 0 0-4.5-2H3v15h4.5a6 6 0 0 1 4.5 2 6 6 0 0 1 4.5-2H21V4h-4.5A6 6 0 0 0 12 6Zm0 0v15',
+        check: 'M5 13l4 4L19 7',
+        chevronDown: 'M6 9l6 6 6-6',
+        chevronRight: 'M9 6l6 6-6 6',
+        close: 'M6 6l12 12M18 6 6 18',
+        collapseAll: 'M7 4l5 5 5-5M7 20l5-5 5 5',
+        copy: 'M9 9h10v10H9zM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1',
+        expandAll: 'M7 9l5-5 5 5M7 15l5 5 5-5',
+        file: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Zm0 0v6h6M8 13h8m-8 4h6',
+        folder: 'M3 5h6l2 3h10v11H3Z',
+        folderOpen: 'M3 6h6l2 2h10v2H3Zm0 4h18l-1.5 9h-15Z',
+        graph: 'M6 6a2.5 2.5 0 1 0 0 .01M18 6a2.5 2.5 0 1 0 0 .01M12 18a2.5 2.5 0 1 0 0 .01M8.2 7.2 15.8 7.2M7.3 8.2 10.8 15.8M16.7 8.2 13.2 15.8',
+        inbox: 'M4 4h16l2 10v6H2v-6l2-10Zm-2 10h6l2 3h4l2-3h6',
+        plus: 'M12 5v14M5 12h14',
+        refresh: 'M20 11a8 8 0 0 0-14.5-4.7L4 8m0-4v4h4M4 13a8 8 0 0 0 14.5 4.7L20 16m0 4v-4h-4',
+        search: 'M21 21l-4.4-4.4m2.4-5.6a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z',
+        settings: 'M4 6h16M4 12h16M4 18h16M8 4v4m8 2v4m-6 2v4',
+        shield: 'M12 3 5 6v6c0 4.5 3 7.5 7 9 4-1.5 7-4.5 7-9V6l-7-3Z',
+        sparkles: 'M12 3v4m0 10v4M3 12h4m10 0h4m-3.2-6.8-2.8 2.8m-6 6-2.8 2.8m0-11.6 2.8 2.8m6 6 2.8 2.8',
+        undo: 'M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11',
+      };
+
+      function icon(name, size) {
+        const cls = size ? 'ui-icon ' + size : 'ui-icon';
+        return '<svg class="' + cls + '" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="' + (ICONS[name] || ICONS.file) + '"/></svg>';
+      }
+
+      function esc(str) {
+        return String(str)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      function normPath(v) {
+        return String(v || '')
+          .trim()
+          .replace(/\\/g, '/')
+          .replace(/^\.\/+/, '')
+          .replace(/^\/+/, '')
+          .replace(/\/{2,}/g, '/')
+          .replace(/\/+$/, '');
+      }
+
+      function matchesPrefix(target, dir) {
+        const t = normPath(target);
+        const d = normPath(dir);
+        if (!t || !d) return false;
+        return t === d || t.indexOf(d + '/') === 0;
+      }
+
+      function toast(msg) {
+        const host = document.getElementById('toast-region');
+        const el = document.createElement('div');
+        el.className = 'toast';
+        el.textContent = msg;
+        host.appendChild(el);
+        window.setTimeout(function () {
+          if (el.parentNode) el.parentNode.removeChild(el);
+        }, 2600);
+      }
+
+      // ======================================================================
+      // Initial Data (outter-brain realistic sample, child role: null inherits)
+      // ======================================================================
+      function buildOutterBrainDirs(mode, scannedDefault) {
+        const isConf = mode === 'configured';
+        const sc = Boolean(scannedDefault);
+        return [
+          {
+            path: '00-inbox',
+            parent: null,
+            fileCount: 28,
+            scanned: sc,
+            hasChildren: true,
+            role: isConf ? 'raw' : 'human',
+            recommended: 'raw',
+            risks: [],
+            reason: '含按日记录的随手记与待整理条目，建议作为随手记与收件箱原料入口',
+          },
+          {
+            path: '00-inbox/clips',
+            parent: '00-inbox',
+            fileCount: 14,
+            scanned: sc,
+            hasChildren: false,
+            role: null, // inherits parent by default
+            recommended: 'raw',
+            risks: [],
+            reason: '网页剪藏归档目录，默认继承父目录原料角色并绑定为剪藏目录',
+          },
+          {
+            path: '10-people',
+            parent: null,
+            fileCount: 19,
+            scanned: sc,
+            hasChildren: false,
+            role: 'human',
+            recommended: 'human',
+            risks: [],
+            reason: '人物档案与私人沟通记录，建议保留人工维护',
+          },
+          {
+            path: '20-projects',
+            parent: null,
+            fileCount: 64,
+            scanned: sc,
+            hasChildren: true,
+            role: 'human',
+            recommended: 'human',
+            risks: ['mixed', 'duplicate_stem'],
+            reason: '同时包含项目方案与任务杂记，且发现 6 篇同名 README.md，建议留作人工目录',
+          },
+          {
+            path: '20-projects/wikra-notes',
+            parent: '20-projects',
+            fileCount: 11,
+            scanned: sc,
+            hasChildren: false,
+            role: null, // inherits parent
+            recommended: 'human',
+            risks: [],
+            reason: '项目个人笔记子目录，如确需参与整理可按需单独设为知识目录',
+          },
+          {
+            path: '30-decisions',
+            parent: null,
+            fileCount: 16,
+            scanned: sc,
+            hasChildren: false,
+            role: isConf ? 'wiki' : 'human',
+            recommended: 'wiki',
+            risks: [],
+            reason: '结构规整的方案与架构决策记录，建议划入知识目录并绑定为决策类定向目录',
+          },
+          {
+            path: '50-work',
+            parent: null,
+            fileCount: 47,
+            scanned: sc,
+            hasChildren: true,
+            role: 'human',
+            recommended: 'human',
+            risks: [],
+            reason: '日常工作文档，建议保持人工；可展开将周报子目录单独设为原料',
+          },
+          {
+            path: '50-work/work-weekly',
+            parent: '50-work',
+            fileCount: 22,
+            scanned: sc,
+            hasChildren: false,
+            role: isConf ? 'raw' : null, // explicit override when configured
+            recommended: 'raw',
+            risks: [],
+            reason: '周期性周报素材，适合作为只读原料提炼进知识目录',
+          },
+          {
+            path: '60-logs',
+            parent: null,
+            fileCount: 112,
+            scanned: sc,
+            hasChildren: false,
+            role: 'human',
+            recommended: 'human',
+            risks: [],
+            reason: '流水日志与日记，不建议由 AI 直接整理改写',
+          },
+          {
+            path: '70-knowledge',
+            parent: null,
+            fileCount: 83,
+            scanned: sc,
+            hasChildren: true,
+            role: isConf ? 'wiki' : 'human',
+            recommended: 'wiki',
+            risks: ['domain_bucketed', 'schema_found'],
+            reason: '按 5 个领域分桶且检测到 70-knowledge/SCHEMA.md，建议普通新页统一落入 70-knowledge/_wikra',
+          },
+          {
+            path: '70-knowledge/drafts',
+            parent: '70-knowledge',
+            fileCount: 9,
+            scanned: sc,
+            hasChildren: false,
+            role: isConf ? 'human' : null, // explicit human override inside wiki
+            recommended: 'human',
+            risks: [],
+            reason: '知识目录内的个人草稿子目录，可单独保留为人工目录不被 AI 改写',
+          },
+          {
+            path: '90-raw',
+            parent: null,
+            fileCount: 35,
+            scanned: sc,
+            hasChildren: false,
+            role: isConf ? 'raw' : 'human',
+            recommended: 'raw',
+            risks: [],
+            reason: '历史归档素材与已登记原件目录，建议保持只读原料',
+          },
+          {
+            path: 'output',
+            parent: null,
+            fileCount: 18,
+            scanned: sc,
+            hasChildren: false,
+            role: isConf ? 'exclude' : 'human',
+            recommended: 'exclude',
+            risks: [],
+            reason: '导出产物目录，建议彻底屏蔽，不进检索与整理',
+          },
+          {
+            path: '99-private',
+            parent: null,
+            fileCount: 0,
+            scanned: false,
+            hasChildren: true, // has children on disk, but MUST stay disabled when excluded
+            role: 'exclude',
+            recommended: 'exclude',
+            risks: [],
+            reason: '扫描前已标记排除，未读取其中任何文件名或内容',
+          },
+        ];
+      }
+
+      function buildDefaultFields(mode) {
+        if (mode === 'configured') {
+          return {
+            captureDir: '00-inbox',
+            clipsDir: '00-inbox/clips',
+            newPageDir: '70-knowledge/_wikra',
+            typeDirs: {
+              decision: '30-decisions',
+              concept: '',
+              entity: '',
+              synthesis: '',
+            },
+            schemaPath: '70-knowledge/SCHEMA.md',
+            indexPath: '70-knowledge/_wikra/index.md',
+            logPath: '70-knowledge/_wikra/log.md',
+          };
+        }
+        return {
+          captureDir: '',
+          clipsDir: '',
+          newPageDir: '',
+          typeDirs: {
+            decision: '',
+            concept: '',
+            entity: '',
+            synthesis: '',
+          },
+          schemaPath: '',
+          indexPath: '',
+          logPath: '',
+        };
+      }
+
+      const RISK_META = {
+        mixed: { label: '混放', tone: 'warning' },
+        duplicate_stem: { label: '重名', tone: 'warning' },
+        domain_bucketed: { label: '领域分桶', tone: 'info' },
+        schema_found: { label: '发现 Schema', tone: 'success' },
+      };
+
+      const TYPE_DIR_LABELS = [
+        { key: 'decision', label: '决策', fieldTitle: '决策类新页定向目录' },
+        { key: 'concept', label: '概念', fieldTitle: '概念类新页定向目录' },
+        { key: 'entity', label: '实体', fieldTitle: '实体类新页定向目录' },
+        { key: 'synthesis', label: '综合', fieldTitle: '综合类新页定向目录' },
+      ];
+
+      const METADATA_CANDIDATES = [
+        {
+          path: '30-decisions/2026-08-14-api-gateway-split.md',
+          title: 'API 网关拆分决策',
+          root: '30-decisions',
+          backfillable: true,
+          applied: false,
+          hasFrontmatter: true,
+          fidelity: ['保留 UTF-8 BOM', '保留 CRLF 换行', '保留注释与插件字段'],
+          suggestions: [
+            { key: 'type', value: 'decision', reason: '位于决策类定向目录 30-decisions/', checked: true },
+            { key: 'created', value: '2026-08-14', reason: '提取自合法文件名日期前缀', checked: true },
+          ],
+          notes: [],
+          frontmatterLines: [
+            { text: '---', kind: 'ctx' },
+            { text: '# obsidian-dataview fields', kind: 'comment' },
+            { text: 'title: API 网关拆分决策', kind: 'ctx' },
+            { text: 'aliases:', kind: 'ctx' },
+            { text: '  - 网关拆分 ADR', kind: 'ctx' },
+            { text: 'tags: [architecture, gateway]', kind: 'ctx' },
+            { text: 'dg-publish: true', kind: 'ctx' },
+          ],
+          bodyLines: ['# API 网关拆分决策', '', '决定将财富工作台 BFF 与鉴权网关解耦部署...'],
+        },
+        {
+          path: '30-decisions/2026-07-01-second-brain-reset.md',
+          title: '个人知识库目录重构原则',
+          root: '30-decisions',
+          backfillable: true,
+          applied: false,
+          hasFrontmatter: false,
+          fidelity: ['文件开头新建页头', '保留 UTF-8 编码与正文首行'],
+          suggestions: [
+            { key: 'type', value: 'decision', reason: '位于决策类定向目录 30-decisions/', checked: true },
+            { key: 'created', value: '2026-07-01', reason: '提取自合法文件名日期前缀', checked: true },
+          ],
+          notes: [],
+          frontmatterLines: [],
+          bodyLines: ['# 个人知识库目录重构原则', '', '所有既有 Obsidian 目录原地保留，不迁移文件、不改写双链。'],
+        },
+        {
+          path: '30-decisions/cache-invalidation-policy.md',
+          title: '多端缓存失效策略',
+          root: '30-decisions',
+          backfillable: true,
+          applied: false,
+          hasFrontmatter: true,
+          fidelity: ['保留 LF 换行', '保留已有插件字段'],
+          suggestions: [
+            { key: 'type', value: 'decision', reason: '位于决策类定向目录 30-decisions/', checked: true },
+          ],
+          notes: [
+            { field: 'created', text: '无可推断日期（留空，不采用文件修改时间）' },
+          ],
+          frontmatterLines: [
+            { text: '---', kind: 'ctx' },
+            { text: 'title: 多端缓存失效策略', kind: 'ctx' },
+            { text: 'cssclasses: [decision-note]', kind: 'ctx' },
+            { text: 'status: accepted', kind: 'ctx' },
+          ],
+          bodyLines: ['# 多端缓存失效策略', '', '采用版本号失效优先，TTL 兜底的二级策略...'],
+        },
+        {
+          path: '70-knowledge/architecture/2026-09-03-event-bus-design.md',
+          title: '端侧事件总线设计笔记',
+          root: '70-knowledge',
+          backfillable: true,
+          applied: false,
+          hasFrontmatter: true,
+          fidelity: ['保留 UTF-8 无 BOM', '保留已有注释与别名'],
+          suggestions: [
+            { key: 'created', value: '2026-09-03', reason: '提取自合法文件名日期前缀', checked: true },
+          ],
+          notes: [
+            { field: 'type', text: '未自动推断类型（需人工按页补充）' },
+          ],
+          frontmatterLines: [
+            { text: '---', kind: 'ctx' },
+            { text: '# 归属架构领域分桶', kind: 'comment' },
+            { text: 'title: 端侧事件总线设计笔记', kind: 'ctx' },
+            { text: 'aliases: [EventBus]', kind: 'ctx' },
+            { text: 'tags: [architecture, client]', kind: 'ctx' },
+          ],
+          bodyLines: ['# 端侧事件总线设计笔记', '', '跨微模块通信保持单向事件流，避免隐式循环订阅...'],
+        },
+        {
+          path: '70-knowledge/frontend/vue3-reactivity-notes.md',
+          title: 'Vue 3 响应式调度摘记',
+          root: '70-knowledge',
+          backfillable: false,
+          applied: false,
+          hasFrontmatter: true,
+          fidelity: ['仅人工按页补充，不会自动写入'],
+          suggestions: [],
+          notes: [
+            { field: 'type', text: '未自动推断类型（需人工按页补充）' },
+            { field: 'created', text: '无可推断日期（留空，不采用文件修改时间）' },
+          ],
+          frontmatterLines: [
+            { text: '---', kind: 'ctx' },
+            { text: 'title: Vue 3 响应式调度摘记', kind: 'ctx' },
+            { text: 'tags: [vue3, frontend]', kind: 'ctx' },
+          ],
+          bodyLines: ['# Vue 3 响应式调度摘记', '', '该页位于领域分桶目录且无日期前缀，仅提醒缺项，不会自动填入默认类型。'],
+        },
+      ];
+
+      const SKIPPED_METADATA_PAGES = [
+        {
+          path: '30-decisions/2026-07-02-auth-migration.md',
+          root: '30-decisions',
+          badge: '保护块未闭合',
+          tone: 'error',
+          detail: '检测到未闭合的人工保护标记或代码块，为防破坏文档结构已安全跳过。',
+        },
+        {
+          path: '70-knowledge/ai-agent/2026-10-11-prompt-playbook.md',
+          root: '70-knowledge',
+          badge: '已设为人工托管',
+          tone: 'info',
+          detail: '页头声明 wikra-managed: false，遵守用户声明不自动修改元信息。',
+        },
+        {
+          path: '30-decisions/2026-06-19-legacy-billing.md',
+          root: '30-decisions',
+          badge: '复杂 YAML 页头',
+          tone: 'warning',
+          detail: '包含特殊键或重复字段，无法安全补充页头字段，已跳过整页。',
+        },
+      ];
+
+      const state = {
+        theme: 'slate',
+        narrow: false,
+        scene: '1',
+
+        // Scene 1
+        s1Mode: 'sidecar', // 'sidecar' | 'corrupt' | 'missing' | 'clean'
+        s1Dismissed: false,
+
+        // Scene 2
+        s2SubView: 'modal', // 'modal' | 'card5'
+        s2Preset: 'sidecar', // 'sidecar' | 'configured' | 'd2block' | 'revconflict'
+        s2RepairMode: null, // null | 'corrupt' | 'missing'
+        s2ScannedOnce: false,
+        s2Expanded: { '00-inbox': true, '50-work': true, '70-knowledge': true, '20-projects': false },
+        s2Dirs: buildOutterBrainDirs('sidecar', false),
+        s2RegisteredRawDirs: [
+          { path: '00-inbox', count: 16 },
+          { path: '90-raw', count: 12 },
+        ],
+        s2SavedSnapshot: null,
+        s2ConfigRevision: 3,
+        s2RevConflict: false,
+        s2ExtraTypesOpen: false,
+        s2Fields: buildDefaultFields('sidecar'),
+
+        // Scene 3
+        s3SubView: 'modal', // 'modal' | 'organize_entry'
+        s3Mode: 'default', // 'default' | 'conflict' | 'empty'
+        s3Scope: 'all', // 'all' | '30-decisions' | '70-knowledge'
+        s3SelectedPath: METADATA_CANDIDATES[0].path,
+        s3SkipExpanded: false,
+        s3ScannedInSession: false,
+        s3Candidates: JSON.parse(JSON.stringify(METADATA_CANDIDATES)),
+        s3Changeset: null,
+
+        // Scene 4
+        s4Width: 230, // 230 | 215
+        s4Dpi: 100, // 100 | 125 | 150
+        s4Filter: 'all', // 'all' | 'wiki' | 'raw'
+        s4EmptyWikiDemo: false,
+        s4Query: '',
+        s4Expanded: {
+          '30-decisions': true,
+          '70-knowledge': true,
+          '70-knowledge/architecture': false,
+          '20-projects': true,
+          '00-inbox': true,
+        },
+        s4ActiveFile: '20-projects/2026-q4-wealth-workbench-client-architecture-review.md',
+        s4McpMode: 'empty_wiki', // 'empty_wiki' | 'corrupt' | 'configured'
+        s4SnippetTab: 'claudeCli',
+        s4McpTested: false,
+        s4RawAllow: ['00-inbox/clips'],
+      };
+
+      state.s2SavedSnapshot = JSON.stringify({ dirs: state.s2Dirs, fields: state.s2Fields });
+
+      // ======================================================================
+      // Scene 2 Unified Zone Resolver (Exclude > Raw > LPM(Wiki, Human) > Human)
+      // ======================================================================
+      function getDirByPath(path) {
+        return state.s2Dirs.find(function (d) { return d.path === path; }) || null;
+      }
+
+      function getParentDir(dir) {
+        if (!dir || !dir.parent) return null;
+        return getDirByPath(dir.parent);
+      }
+
+      function effectiveRoleOf(dir) {
+        if (!dir) return 'human';
+        const p = getParentDir(dir);
+        const parentEff = p ? effectiveRoleOf(p) : null;
+        if (parentEff === 'exclude') return 'exclude';
+        if (parentEff === 'raw') {
+          return dir.role === 'exclude' ? 'exclude' : 'raw';
+        }
+        if (dir.role === null) return parentEff || 'human';
+        return dir.role;
+      }
+
+      function collectRoleBuckets() {
+        const excludeDirs = ['.git', '.obsidian', '.trash'];
+        const rawDirs = [];
+        const wikiRoots = [];
+        const humanOverrides = [];
+
+        state.s2Dirs.forEach(function (d) {
+          const eff = effectiveRoleOf(d);
+          const p = getParentDir(d);
+          const parentEff = p ? effectiveRoleOf(p) : null;
+          if (eff === 'exclude') {
+            if (parentEff !== 'exclude' && excludeDirs.indexOf(d.path) === -1) {
+              excludeDirs.push(d.path);
+            }
+          } else if (eff === 'raw') {
+            if (parentEff !== 'raw') rawDirs.push(d.path);
+          } else if (eff === 'wiki') {
+            if (parentEff !== 'wiki') wikiRoots.push(d.path);
+          } else if (eff === 'human') {
+            // Only record top-level human dirs OR explicit human overrides inside a wiki parent
+            if (!p || parentEff === 'wiki') {
+              humanOverrides.push(d.path);
+            }
+          }
+        });
+
+        return {
+          excludeDirs: excludeDirs,
+          rawDirs: rawDirs,
+          wikiRoots: wikiRoots,
+          humanDirs: humanOverrides,
+        };
+      }
+
+      function resolveZone(targetPath, buckets) {
+        const b = buckets || collectRoleBuckets();
+        const t = normPath(targetPath);
+        if (!t) return null;
+
+        // 1. Exclude always wins
+        for (let i = 0; i < b.excludeDirs.length; i++) {
+          if (matchesPrefix(t, b.excludeDirs[i])) return 'exclude';
+        }
+        // 2. Raw strictly overrides Wiki/Human
+        for (let i = 0; i < b.rawDirs.length; i++) {
+          if (matchesPrefix(t, b.rawDirs[i])) return 'raw';
+        }
+        // 3. Longest Prefix Match across Wiki & Human
+        let bestLen = -1;
+        let bestZone = 'human';
+        b.wikiRoots.forEach(function (w) {
+          if (matchesPrefix(t, w) && w.length > bestLen) {
+            bestLen = w.length;
+            bestZone = 'wiki';
+          }
+        });
+        b.humanDirs.forEach(function (h) {
+          if (matchesPrefix(t, h) && h.length >= bestLen) {
+            bestLen = h.length;
+            bestZone = 'human';
+          }
+        });
+        return bestZone;
+      }
+
+      function computeEffectiveConfig() {
+        const b = collectRoleBuckets();
+        const d2Violations = [];
+        state.s2RegisteredRawDirs.forEach(function (reg) {
+          if (resolveZone(reg.path, b) === 'wiki') {
+            d2Violations.push({ path: reg.path, count: reg.count });
+          }
+        });
+
+        const f = state.s2Fields;
+        const fieldErrors = {};
+
+        const cap = normPath(f.captureDir);
+        const clips = normPath(f.clipsDir);
+        const newPage = normPath(f.newPageDir);
+        const schema = normPath(f.schemaPath);
+        const idx = normPath(f.indexPath);
+        const log = normPath(f.logPath);
+
+        // captureDir & clipsDir MUST resolve to raw (even if rawDirs is empty)
+        if (!cap) {
+          fieldErrors.captureDir = '请填写位于「原料」区的随手记保存目录';
+        } else if (resolveZone(cap, b) !== 'raw') {
+          fieldErrors.captureDir = '当前有效分区非「原料」，请先将对应目录设为原料或调整路径';
+        }
+
+        if (!clips) {
+          fieldErrors.clipsDir = '请填写位于「原料」区的收件箱剪藏目录';
+        } else if (resolveZone(clips, b) !== 'raw') {
+          fieldErrors.clipsDir = '当前有效分区非「原料」，请先将对应目录设为原料或调整路径';
+        }
+
+        // newPageDir / typeDirs.* / indexPath / logPath: whenever non-empty, MUST resolve to wiki
+        if (newPage && resolveZone(newPage, b) !== 'wiki') {
+          fieldErrors.newPageDir = '有效分区必须为「知识」目录（不能落在原料、人工或排除区）';
+        }
+
+        TYPE_DIR_LABELS.forEach(function (item) {
+          const val = normPath(f.typeDirs[item.key]);
+          if (val && resolveZone(val, b) !== 'wiki') {
+            fieldErrors['type_' + item.key] = item.label + '类定向目录的有效分区必须为「知识」目录';
+          }
+        });
+
+        if (schema && resolveZone(schema, b) === 'exclude') {
+          fieldErrors.schemaPath = '规范文件不能位于已排除目录中';
+        }
+        if (idx && resolveZone(idx, b) !== 'wiki') {
+          fieldErrors.indexPath = '目录总览页有效分区必须为「知识」目录，或留空关闭';
+        }
+        if (log && resolveZone(log, b) !== 'wiki') {
+          fieldErrors.logPath = '整理日志页有效分区必须为「知识」目录，或留空关闭';
+        }
+
+        return {
+          wikiRoots: b.wikiRoots,
+          rawDirs: b.rawDirs,
+          humanDirs: b.humanDirs,
+          excludeDirs: b.excludeDirs,
+          d2Violations: d2Violations,
+          fieldErrors: fieldErrors,
+          hasBlockers: d2Violations.length > 0 || Object.keys(fieldErrors).length > 0 || state.s2RevConflict,
+        };
+      }
+
+      function applyS2Preset(preset) {
+        state.s2Preset = preset;
+        state.s2RevConflict = false;
+        state.s2RepairMode = null;
+        state.s2Expanded = { '00-inbox': true, '50-work': true, '70-knowledge': true, '20-projects': false };
+        state.s2RegisteredRawDirs = [
+          { path: '00-inbox', count: 16 },
+          { path: '90-raw', count: 12 },
+        ];
+        if (preset === 'sidecar') {
+          state.s2ScannedOnce = false;
+          state.s2Dirs = buildOutterBrainDirs('sidecar', false);
+          state.s2Fields = buildDefaultFields('sidecar');
+          state.s2ExtraTypesOpen = false;
+          state.s2SavedSnapshot = JSON.stringify({ dirs: state.s2Dirs, fields: state.s2Fields });
+        } else if (preset === 'configured') {
+          state.s2ScannedOnce = false;
+          state.s2Dirs = buildOutterBrainDirs('configured', false);
+          state.s2Fields = buildDefaultFields('configured');
+          state.s2ExtraTypesOpen = false;
+          state.s2SavedSnapshot = JSON.stringify({ dirs: state.s2Dirs, fields: state.s2Fields });
+        } else if (preset === 'd2block') {
+          state.s2ScannedOnce = true;
+          state.s2Dirs = buildOutterBrainDirs('configured', true);
+          const raw90 = getDirByPath('90-raw');
+          if (raw90) raw90.role = 'wiki';
+          // Add an unlisted deep historical raw directory under 30-decisions to demonstrate multi-conflict + deep append
+          state.s2RegisteredRawDirs = [
+            { path: '00-inbox', count: 16 },
+            { path: '90-raw', count: 12 },
+            { path: '30-decisions/archive-inbox', count: 3 },
+          ];
+          state.s2Fields = buildDefaultFields('configured');
+          state.s2ExtraTypesOpen = false;
+        } else if (preset === 'revconflict') {
+          state.s2ScannedOnce = true;
+          state.s2Dirs = buildOutterBrainDirs('configured', true);
+          state.s2Fields = buildDefaultFields('configured');
+          state.s2ExtraTypesOpen = false;
+          state.s2RevConflict = true;
+        }
+      }
+
+      // ======================================================================
+      // Render Scene 1: Sidecar Banner + Corrupt / Missing Config Alert
+      // ======================================================================
+      function renderScene1() {
+        const showBanner = state.s1Mode !== 'clean' && !(state.s1Mode === 'sidecar' && state.s1Dismissed);
+        let bannerHtml = '';
+        if (showBanner) {
+          if (state.s1Mode === 'sidecar') {
+            bannerHtml =
+              '<div class="vault-status-strip sidecar" role="status">' +
+                '<div class="vault-strip-main">' +
+                  '<span style="color:var(--info);margin-top:2px;">' + icon('shield', 'sm') + '</span>' +
+                  '<span><strong>当前仅本地浏览（旁挂只读态）：</strong>原有目录仅本地浏览与搜索，AI 不改写、MCP 外部不可见</span>' +
+                '</div>' +
+                '<div class="vault-strip-actions">' +
+                  '<button type="button" class="btn active-toggle xs" data-act="s1-open-mapping">配置目录角色</button>' +
+                  '<button type="button" class="btn quiet xs" data-act="s1-dismiss">保持旁挂（本次隐藏）</button>' +
+                '</div>' +
+              '</div>';
+          } else if (state.s1Mode === 'corrupt') {
+            bannerHtml =
+              '<div class="vault-status-strip corrupt" role="alert">' +
+                '<div class="vault-strip-main">' +
+                  '<span style="color:var(--error);margin-top:2px;">' + icon('alert', 'sm') + '</span>' +
+                  '<span><strong>配置文件无法读取（<code class="mono">.wikra/config.json</code>）：</strong>第 8 行格式有误（对象属性末尾存在多余逗号）。当前已暂停 AI 整理与外部读取，你仍可正常本地浏览与复制已有正文。</span>' +
+                '</div>' +
+                '<div class="vault-strip-actions">' +
+                  '<button type="button" class="btn danger-outline xs" data-act="s1-open-repair-corrupt">打开配置修复</button>' +
+                  '<button type="button" class="btn xs" data-act="s1-recheck">重新检测</button>' +
+                  '<button type="button" class="btn quiet xs" data-act="s1-copy-err">复制错误详情</button>' +
+                '</div>' +
+              '</div>';
+          } else if (state.s1Mode === 'missing') {
+            bannerHtml =
+              '<div class="vault-status-strip corrupt" role="alert">' +
+                '<div class="vault-strip-main">' +
+                  '<span style="color:var(--error);margin-top:2px;">' + icon('alert', 'sm') + '</span>' +
+                  '<span><strong>未找到此前已启用的配置文件（<code class="mono">.wikra/config.json</code>）：</strong>为防权限放宽，当前已暂停 AI 整理与外部读取，本地浏览与正文复制不受影响。</span>' +
+                '</div>' +
+                '<div class="vault-strip-actions">' +
+                  '<button type="button" class="btn danger-outline xs" data-act="s1-open-repair-missing">打开配置修复</button>' +
+                  '<button type="button" class="btn xs" data-act="s1-recheck">重新检测</button>' +
+                '</div>' +
+              '</div>';
+          }
+        }
+
+        const isClean = state.s1Mode === 'clean';
+        const statusText =
+          state.s1Mode === 'sidecar' ? '仅本地浏览（未写 .wikra/config.json）'
+          : state.s1Mode === 'corrupt' ? '配置文件有误 · 已暂停 AI 与外部读取'
+          : state.s1Mode === 'missing' ? '配置文件缺失 · 已暂停 AI 与外部读取'
+          : '已配置 2 个知识目录 · 3 个原料目录';
+
+        const docZoneBadge =
+          state.s1Mode === 'sidecar' ? '<span class="pill info">仅本地浏览 · AI 不改写</span>'
+          : (state.s1Mode === 'corrupt' || state.s1Mode === 'missing') ? '<span class="pill error">配置异常 · 本地只读可用</span>'
+          : '<span class="pill accent">知识目录 · 可整理</span>';
+
+        const sidebarHtml = isClean
+          ? '<div class="tree-section">' +
+              '<div class="tree-section-head">' +
+                icon('chevronDown', 'sm') +
+                '<span class="tree-section-title">知识与个人目录</span>' +
+                '<span class="tree-section-count">182</span>' +
+              '</div>' +
+              '<div class="tree-list">' +
+                renderSimpleTreeRow('folder', '30-decisions', 16, false) +
+                renderSimpleTreeRow('folder', '70-knowledge', 83, false, true) +
+                renderSimpleTreeRow('file', 'event-bus-design', null, false, true, true) +
+                renderSimpleTreeRow('folder', '10-people', 19, true) +
+                renderSimpleTreeRow('folder', '20-projects', 64, true) +
+              '</div>' +
+            '</div>' +
+            '<div class="tree-section">' +
+              '<div class="tree-section-head">' +
+                icon('chevronDown', 'sm') +
+                '<span class="tree-section-title">原始文件（3 个目录）</span>' +
+                '<span class="tree-section-count">85</span>' +
+              '</div>' +
+              '<div class="tree-list">' +
+                renderSimpleTreeRow('folder', '00-inbox', 28, false) +
+                renderSimpleTreeRow('folder', '50-work/work-weekly', 22, false) +
+                renderSimpleTreeRow('folder', '90-raw', 35, false) +
+              '</div>' +
+            '</div>'
+          : '<div class="tree-section">' +
+              '<div class="tree-section-head">' +
+                icon('chevronDown', 'sm') +
+                '<span class="tree-section-title">本地目录（仅本地浏览）</span>' +
+                '<span class="tree-section-count">245</span>' +
+              '</div>' +
+              '<div class="tree-list">' +
+                renderSimpleTreeRow('folder', '00-inbox', 28, true) +
+                renderSimpleTreeRow('folder', '10-people', 19, true) +
+                renderSimpleTreeRow('folder', '20-projects', 64, true) +
+                renderSimpleTreeRow('folder', '30-decisions', 16, true) +
+                renderSimpleTreeRow('folder', '70-knowledge', 83, true, true) +
+                renderSimpleTreeRow('file', 'event-bus-design', null, false, true, true) +
+                renderSimpleTreeRow('folder', '90-raw', 35, true) +
+              '</div>' +
+            '</div>';
+
+        return (
+          '<div class="demo-subbar">' +
+            '<div class="row-flex">' +
+              '<span class="demo-subbar-label">场景 1 状态切换：</span>' +
+              '<button type="button" class="demo-chip ' + (state.s1Mode === 'sidecar' ? 'active' : '') + '" data-s1="sidecar">仅本地浏览（outter-brain 初次打开）</button>' +
+              '<button type="button" class="demo-chip ' + (state.s1Mode === 'corrupt' ? 'active' : '') + '" data-s1="corrupt">配置文件损坏</button>' +
+              '<button type="button" class="demo-chip ' + (state.s1Mode === 'missing' ? 'active' : '') + '" data-s1="missing">迁移后配置缺失</button>' +
+              '<button type="button" class="demo-chip ' + (state.s1Mode === 'clean' ? 'active' : '') + '" data-s1="clean">已配置正常态</button>' +
+            '</div>' +
+            (state.s1Mode === 'sidecar' && state.s1Dismissed
+              ? '<button type="button" class="btn quiet xs" data-act="s1-restore">恢复显示引导条</button>'
+              : '<span class="hint">顶部细条非阻塞，不锁死浏览、草稿或正文复制</span>') +
+          '</div>' +
+          '<div class="wb-shell">' +
+            '<div class="wb-topbar">' +
+              '<div class="row-flex">' +
+                '<span class="brand-glyph">W</span>' +
+                '<strong style="font-size:13px;">Wikra</strong>' +
+                '<span class="vault-chip">outter-brain</span>' +
+              '</div>' +
+              '<div class="wb-search">' + icon('search', 'sm') + '<span>本地搜索知识与目录（Ctrl+K）</span></div>' +
+              '<div class="row-flex">' +
+                '<button type="button" class="btn primary xs" data-act="s1-capture">随手记</button>' +
+                '<button type="button" class="btn quiet xs" data-act="s1-open-mapping">目录设置</button>' +
+              '</div>' +
+            '</div>' +
+            bannerHtml +
+            '<div class="wb-body">' +
+              '<nav class="nav-rail" aria-label="主导航">' +
+                '<div class="nav-group">' +
+                  '<button type="button" class="nav-item active">' + icon('book', 'lg') + '<span>知识库</span></button>' +
+                  '<button type="button" class="nav-item">' + icon('inbox', 'lg') + '<span>收件箱</span></button>' +
+                  '<button type="button" class="nav-item" data-jump="3">' + icon('sparkles', 'lg') + '<span>整理</span></button>' +
+                  '<button type="button" class="nav-item">' + icon('graph', 'lg') + '<span>图谱</span></button>' +
+                '</div>' +
+                '<div class="nav-group">' +
+                  '<button type="button" class="nav-item" data-jump="2">' + icon('settings', 'lg') + '<span>设置</span></button>' +
+                '</div>' +
+              '</nav>' +
+              '<aside class="left-pane">' +
+                '<div class="pane-header">' +
+                  '<div class="segmented">' +
+                    '<button type="button" class="active">全部</button>' +
+                    '<button type="button">知识页</button>' +
+                    '<button type="button">原文</button>' +
+                  '</div>' +
+                '</div>' +
+                '<div class="tree-scroll">' + sidebarHtml + '</div>' +
+              '</aside>' +
+              '<section class="wb-stage">' +
+                '<div class="doc-toolbar">' +
+                  '<div class="row-flex">' +
+                    '<span class="mono hint">70-knowledge/architecture/2026-09-03-event-bus-design.md</span>' +
+                    docZoneBadge +
+                  '</div>' +
+                  '<div class="row-flex">' +
+                    '<button type="button" class="btn xs" data-act="s1-copy-doc">' + icon('copy', 'sm') + ' 复制正文</button>' +
+                    '<button type="button" class="btn xs" data-act="s1-open-mapping">目录角色</button>' +
+                  '</div>' +
+                '</div>' +
+                '<div class="doc-scroll">' +
+                  '<article class="doc-paper">' +
+                    '<h1>端侧事件总线设计笔记</h1>' +
+                    '<p>存量 Obsidian 知识库首次打开时，Wikra 保持完全零写盘与零改写：不会自动生成配置文件，也不会挪动或重写原有目录中的任何一篇 Markdown。</p>' +
+                    '<p>即使配置文件在外部被误改损坏或意外删除，工作台仍保持可浏览、可复制正文、可随时打开配置修复，绝不锁死窗口或阻塞你的日常工作。</p>' +
+                    '<pre class="mono">---\ntitle: 端侧事件总线设计笔记\naliases: [EventBus]\ntags: [architecture, client]\n---</pre>' +
+                  '</article>' +
+                '</div>' +
+              '</section>' +
+            '</div>' +
+            '<footer class="wb-statusbar">' +
+              '<span>本地库：outter-brain · ' + statusText + '</span>' +
+              '<span><span class="status-dot ' + (isClean ? '' : state.s1Mode === 'sidecar' ? 'off' : 'err') + '"></span>外部共享：' + (isClean ? '仅暴露 2 个知识目录' : '已暂停外部读取') + '</span>' +
+            '</footer>' +
+          '</div>'
+        );
+      }
+
+      function renderSimpleTreeRow(kind, name, count, isHuman, expanded, active) {
+        const pad = kind === 'file' ? 28 : 8;
+        const ic = kind === 'folder' ? icon(expanded ? 'folderOpen' : 'folder', 'sm') : icon('file', 'sm');
+        return (
+          '<button type="button" class="tree-row ' + (kind === 'folder' ? 'tree-folder' : 'tree-file') + (active ? ' active' : '') + '" style="padding-left:' + pad + 'px;">' +
+            (kind === 'folder' ? icon(expanded ? 'chevronDown' : 'chevronRight', 'sm') : '') +
+            ic +
+            '<span class="tree-label">' + esc(name) + '</span>' +
+            (isHuman ? '<span class="tree-tag-human">人工</span>' : '') +
+            (count !== null ? '<span class="tree-count">' + count + '</span>' : '') +
+          '</button>'
+        );
+      }
+
+      // ======================================================================
+      // Render Scene 2: Settings Card 5 + VaultMappingModal
+      // ======================================================================
+      function renderScene2() {
+        const eff = computeEffectiveConfig();
+        const isDirty = JSON.stringify({ dirs: state.s2Dirs, fields: state.s2Fields }) !== state.s2SavedSnapshot;
+
+        const subbar =
+          '<div class="demo-subbar">' +
+            '<div class="row-flex">' +
+              '<span class="demo-subbar-label">视图与样本：</span>' +
+              '<button type="button" class="demo-chip ' + (state.s2SubView === 'modal' && state.s2Preset === 'sidecar' && !state.s2RepairMode ? 'active' : '') + '" data-s2-preset="sidecar">首次扫描存量库</button>' +
+              '<button type="button" class="demo-chip ' + (state.s2SubView === 'modal' && state.s2Preset === 'configured' && !state.s2RepairMode ? 'active' : '') + '" data-s2-preset="configured">已有配置（不自动覆盖）</button>' +
+              '<button type="button" class="demo-chip ' + (state.s2SubView === 'modal' && state.s2Preset === 'd2block' ? 'active' : '') + '" data-s2-preset="d2block">历史原件多目录拦截</button>' +
+              '<button type="button" class="demo-chip ' + (state.s2SubView === 'modal' && state.s2Preset === 'revconflict' ? 'active' : '') + '" data-s2-preset="revconflict">版本冲突重载态</button>' +
+              '<button type="button" class="demo-chip ' + (state.s2SubView === 'card5' ? 'active' : '') + '" data-s2-view="card5">设置页卡片 5 入口</button>' +
+            '</div>' +
+            '<span class="hint">底栏固定常驻可见，四分区与落点均由统一嵌套规则实时校验</span>' +
+          '</div>';
+
+        if (state.s2SubView === 'card5') {
+          return subbar + renderSettingsCard5(eff);
+        }
+
+        const excludedDraftCount = state.s2Dirs.filter(function (d) { return effectiveRoleOf(d) === 'exclude'; }).length;
+        const scannedCount = state.s2Dirs.filter(function (d) { return d.scanned && effectiveRoleOf(d) !== 'exclude'; }).length;
+
+        const regRawMap = {};
+        state.s2RegisteredRawDirs.forEach(function (r) { regRawMap[r.path] = r.count; });
+
+        // Directory rows
+        let rowsHtml = '';
+        state.s2Dirs.forEach(function (d) {
+          const parentObj = getParentDir(d);
+          const parentEff = parentObj ? effectiveRoleOf(parentObj) : null;
+          // Never render children if parent is collapsed OR parent is excluded
+          if (parentObj && (!state.s2Expanded[parentObj.path] || parentEff === 'exclude')) return;
+
+          const effRole = effectiveRoleOf(d);
+          const isExcluded = effRole === 'exclude';
+          const lockedByExclude = parentEff === 'exclude';
+          const lockedByRaw = parentEff === 'raw';
+          const isInheriting = Boolean(parentObj && d.role === null);
+          const regCount = regRawMap[d.path] || 0;
+          const isD2Hit = effRole === 'wiki' && regCount > 0;
+
+          const roleBtns = [
+            { id: 'exclude', label: '排除' },
+            { id: 'raw', label: '原料' },
+            { id: 'wiki', label: '知识' },
+            { id: 'human', label: '人工' },
+          ].map(function (r) {
+            const active = effRole === r.id ? 'active-' + r.id : '';
+            const disabled =
+              (lockedByExclude && r.id !== 'exclude')
+              || (lockedByRaw && (r.id === 'wiki' || r.id === 'human'));
+            const titleAttr = disabled
+              ? (lockedByExclude ? '父目录已排除' : '原料子目录不可反向设为知识或人工')
+              : '设为' + r.label;
+            return '<button type="button" class="' + active + '" ' + (disabled ? 'disabled ' : '') + 'title="' + esc(titleAttr) + '" data-dir-role="' + esc(d.path) + '" data-role="' + r.id + '">' + r.label + '</button>';
+          }).join('');
+
+          const countBadge = isExcluded
+            ? '<span class="pill">已屏蔽</span>'
+            : d.scanned
+              ? '<span class="pill">' + d.fileCount + ' 篇</span>'
+              : '<span class="pill">待扫描</span>';
+
+          let subHtml = '';
+          if (isExcluded) {
+            subHtml = '<span>彻底屏蔽 · 扫描前直接跳过，禁止展开且不读取文件名与正文</span>';
+          } else if (isD2Hit) {
+            subHtml = '<span class="pill error">含 ' + regCount + ' 篇已登记原文</span><span style="color:var(--error);">不可划入知识目录，请保留为「原料」角色</span>';
+          } else if (lockedByRaw) {
+            subHtml = '<span>原料子目录不可反向设为知识或人工（当前继承父目录原料角色，仅允许改为排除）</span>';
+          } else if (d.scanned) {
+            const badges = (d.risks || []).map(function (rk) {
+              const meta = RISK_META[rk];
+              return meta ? '<span class="pill ' + meta.tone + '">' + meta.label + '</span>' : '';
+            }).join('');
+            const recMap = { exclude: '排除', raw: '原料', wiki: '知识', human: '人工' };
+            const diffHint = d.recommended !== effRole
+              ? '<span class="pill accent">建议：' + recMap[d.recommended] + '</span>'
+              : '<span class="pill success">符合建议</span>';
+            subHtml = badges + diffHint + '<span>' + esc(d.reason) + '</span>';
+          } else {
+            subHtml = '<span>未扫描磁盘内容；可直接选择目录角色，或先标记排除后点扫描建议</span>';
+          }
+
+          const expandBtn = d.hasChildren
+            ? '<button type="button" class="icon-btn" style="width:20px;height:20px;" ' +
+                (isExcluded ? 'disabled title="已排除目录禁止展开"' : 'data-dir-expand="' + esc(d.path) + '" aria-label="展开或折叠子目录"') +
+              '>' + icon(!isExcluded && state.s2Expanded[d.path] ? 'chevronDown' : 'chevronRight', 'sm') + '</button>'
+            : '<span style="width:20px;display:inline-block;"></span>';
+
+          rowsHtml +=
+            '<div class="dir-row' + (d.parent ? ' is-child' : '') + (isExcluded ? ' is-excluded' : '') + (isD2Hit ? ' has-conflict' : '') + '">' +
+              '<div class="dir-row-top">' +
+                '<div class="dir-row-id">' +
+                  expandBtn +
+                  '<span style="color:var(--muted);">' + icon(!isExcluded && d.hasChildren && state.s2Expanded[d.path] ? 'folderOpen' : 'folder', 'sm') + '</span>' +
+                  '<span class="dir-path">' + esc(d.path) + '/</span>' +
+                  countBadge +
+                  (isInheriting ? '<span class="pill">继承父目录</span>' : '') +
+                  (regCount > 0 ? '<span class="pill info">已登记原文 ' + regCount + ' 篇</span>' : '') +
+                '</div>' +
+                '<div class="role-seg" role="group" aria-label="' + esc(d.path) + ' 角色切换">' + roleBtns + '</div>' +
+              '</div>' +
+              '<div class="dir-row-sub">' + subHtml + '</div>' +
+            '</div>';
+        });
+
+        // Repair & Blocker banners (distinguish Corrupt vs MigratedMissing — B5)
+        let blockersHtml = '';
+        if (state.s2RepairMode === 'corrupt') {
+          blockersHtml +=
+            '<div class="notice error row-between" role="alert">' +
+              '<span><strong>正在修复损坏的配置文件（<code class="mono">.wikra/config.json</code>）：</strong>第 8 行格式有误（对象属性末尾存在多余逗号）。核对下方目录角色并保存，即可重新保存合法配置。</span>' +
+              '<button type="button" class="btn xs" data-act="s2-reload-disk">重新读取磁盘文件</button>' +
+            '</div>';
+        } else if (state.s2RepairMode === 'missing') {
+          blockersHtml +=
+            '<div class="notice error row-between" role="alert">' +
+              '<span><strong>此前启用的配置文件已缺失（<code class="mono">.wikra/config.json</code>）：</strong>核对下方目录角色并保存即可重建配置，恢复 AI 整理与外部只读共享。</span>' +
+              '<button type="button" class="btn xs" data-act="s2-reload-disk">重新检测磁盘文件</button>' +
+            '</div>';
+        }
+
+        // B3: List ALL conflicting historical raw directories (including unlisted deep subdirs)
+        if (eff.d2Violations.length > 0) {
+          const vItemsHtml = eff.d2Violations.map(function (v) {
+            const existsInList = Boolean(getDirByPath(v.path));
+            const btnLabel = existsInList ? '恢复 ' + v.path + '/ 为原料' : '追加 ' + v.path + '/ 为原料';
+            return (
+              '<div class="d2-item">' +
+                '<span><code class="mono">' + esc(v.path) + '/</code>（含 ' + v.count + ' 篇历史已登记原文' + (existsInList ? '' : ' · 深层子目录') + '）</span>' +
+                '<button type="button" class="btn danger-outline xs" data-act="s2-fix-d2" data-path="' + esc(v.path) + '">' + esc(btnLabel) + '</button>' +
+              '</div>'
+            );
+          }).join('');
+
+          blockersHtml +=
+            '<div class="notice error" role="alert">' +
+              '<div class="row-between">' +
+                '<strong>无法保存（历史原件保护）：以下 ' + eff.d2Violations.length + ' 个目录包含已登记原文，不能落入知识目录</strong>' +
+                (eff.d2Violations.length >= 2
+                  ? '<button type="button" class="btn danger-outline xs" data-act="s2-fix-d2-all">全部恢复为原料</button>'
+                  : '') +
+              '</div>' +
+              '<div class="d2-list">' + vItemsHtml + '</div>' +
+            '</div>';
+        }
+
+        if (state.s2RevConflict) {
+          blockersHtml +=
+            '<div class="notice warning row-between" role="alert">' +
+              '<span><strong>配置版本冲突：</strong><code class="mono">.wikra/config.json</code> 在磁盘上已被外部更新（当前编辑基于旧版本 #' + state.s2ConfigRevision + '）。为防覆盖你的手动修改，本次未保存。</span>' +
+              '<button type="button" class="btn primary xs" data-act="s2-reload-disk">重新加载磁盘配置</button>' +
+            '</div>';
+        }
+
+        const dir70 = getDirByPath('70-knowledge');
+        const schemaDetected = Boolean(dir70 && dir70.scanned && effectiveRoleOf(dir70) !== 'exclude');
+        const schemaFoundBtn = (schemaDetected && state.s2Fields.schemaPath !== '70-knowledge/SCHEMA.md')
+          ? '<button type="button" class="btn active-toggle xs" data-act="s2-fill-schema">填入已发现路径</button>'
+          : '';
+
+        // B1: Auto-expand extra type_dirs if any of concept/entity/synthesis is non-empty
+        const extraTypeKeys = TYPE_DIR_LABELS.slice(1);
+        const hasExtraTypeValue = extraTypeKeys.some(function (t) { return normPath(state.s2Fields.typeDirs[t.key]).length > 0; });
+        const showExtraTypes = state.s2ExtraTypesOpen || hasExtraTypeValue;
+
+        const extraTypesHtml = showExtraTypes
+          ? '<div class="extra-types-box">' +
+              '<div class="form-grid">' +
+                extraTypeKeys.map(function (t) {
+                  const err = eff.fieldErrors['type_' + t.key];
+                  return (
+                    '<div class="field">' +
+                      '<label><span>' + t.fieldTitle + '</span><button type="button" class="btn quiet xs" data-act="s2-clear-type" data-type-key="' + t.key + '">留空回落</button></label>' +
+                      '<input type="text" data-s2-type="' + t.key + '" value="' + esc(state.s2Fields.typeDirs[t.key]) + '" placeholder="留空则默认写入普通新页落点" class="' + (err ? 'invalid' : '') + '">' +
+                      (err ? '<span class="field-err">' + err + '</span>' : '') +
+                    '</div>'
+                  );
+                }).join('') +
+              '</div>' +
+            '</div>'
+          : '';
+
+        // Effective Preview Card (reflecting ALL non-empty type_dirs — B1)
+        const wikiChips = eff.wikiRoots.length > 0
+          ? eff.wikiRoots.map(function (p) { return '<span class="path-chip wiki">' + esc(p) + '/</span>'; }).join('')
+          : '<span class="pill warning">未指定（仅本地浏览 · AI 不会改写任何目录）</span>';
+
+        const mcpScopeHtml = eff.wikiRoots.length > 0
+          ? '<span class="hint">默认仅暴露：</span>' + eff.wikiRoots.map(function (p) { return '<span class="path-chip wiki">' + esc(p) + '/</span>'; }).join('') + '<span class="hint">及页内逐字短引</span>'
+          : '<span class="pill warning">已暂停外部读取（外部 Agent 读不到任何文件）</span>';
+
+        const typeDestParts = [];
+        if (normPath(state.s2Fields.newPageDir)) {
+          typeDestParts.push('普通新页 → <code class="mono">' + esc(normPath(state.s2Fields.newPageDir)) + '/</code>');
+        }
+        TYPE_DIR_LABELS.forEach(function (t) {
+          const val = normPath(state.s2Fields.typeDirs[t.key]);
+          if (val) typeDestParts.push(t.label + ' → <code class="mono">' + esc(val) + '/</code>');
+        });
+        const destSummary = typeDestParts.length > 0
+          ? '<span>' + typeDestParts.join(' · ') + '</span>'
+          : '<span class="hint">未指定知识目录写入落点</span>';
+
+        const excludeChips = eff.excludeDirs.map(function (p) {
+          return '<span class="path-chip exclude">' + esc(p) + '</span>';
+        }).join('');
+
+        return (
+          subbar +
+          '<div class="modal-stage-bg">' +
+            '<div class="modal-card">' +
+              '<div class="modal-head">' +
+                '<div class="row-flex">' +
+                  '<strong style="font-size:14px;">目录角色映射</strong>' +
+                  '<span class="vault-chip">outter-brain</span>' +
+                  '<span class="pill ' + (eff.wikiRoots.length ? 'accent' : 'info') + '">' +
+                    (eff.wikiRoots.length ? '版本 #' + state.s2ConfigRevision : '仅本地浏览') +
+                  '</span>' +
+                '</div>' +
+                '<button type="button" class="icon-btn" data-s2-view="card5" aria-label="返回设置页卡片">' + icon('close', 'sm') + '</button>' +
+              '</div>' +
+
+              '<div class="modal-body">' +
+                '<div class="notice accent row-flex">' +
+                  '<span style="color:var(--accent);">' + icon('shield', 'sm') + '</span>' +
+                  '<span>仅设置目录角色，不移动文件、不改原件，也不影响 Obsidian 双链。</span>' +
+                '</div>' +
+
+                blockersHtml +
+
+                '<div class="step-bar">' +
+                  '<div class="row-flex" style="flex:1 1 320px;">' +
+                    '<span class="step-num">1</span>' +
+                    '<span><strong>先标排除再扫描：</strong>先将隐私目录切为「排除」（已标记 ' + excludedDraftCount + ' 项），再点击扫描，已排除目录会在扫描前直接跳过，不读取任何文件名与正文。</span>' +
+                  '</div>' +
+                  '<div class="row-flex">' +
+                    '<button type="button" class="btn sm" data-act="s2-scan">' + icon('search', 'sm') + (state.s2ScannedOnce ? ' 重新扫描建议' : ' 扫描并给出建议') + '</button>' +
+                    (state.s2ScannedOnce
+                      ? '<button type="button" class="btn active-toggle sm" data-act="s2-apply-rec">填入推荐建议</button>'
+                      : '') +
+                  '</div>' +
+                '</div>' +
+
+                (state.s2ScannedOnce
+                  ? '<div class="row-between" style="font-size:12px;">' +
+                      '<span class="hint">已只读分析 ' + scannedCount + ' 个目录，跳过 ' + excludedDraftCount + ' 个排除目录。<strong>扫描结果绝不自动覆盖已有配置</strong>，点击「填入推荐建议」后仅写入草稿且自动跳过已排除目录。</span>' +
+                      '<span class="hint">优先级：排除 &gt; 原料 &gt; 知识 / 人工</span>' +
+                    '</div>'
+                  : '') +
+
+                '<div class="dir-table">' + rowsHtml + '</div>' +
+
+                '<div class="section-box">' +
+                  '<div class="row-between">' +
+                    '<strong style="font-size:13px;">关键写入落点与控制文件</strong>' +
+                    '<span class="hint">均填写工作区相对路径；目录总览与整理日志可留空关闭</span>' +
+                  '</div>' +
+                  '<div class="form-grid">' +
+                    '<div class="field">' +
+                      '<label>随手记保存目录<span class="hint">须位于原料区</span></label>' +
+                      '<input type="text" data-s2-field="captureDir" value="' + esc(state.s2Fields.captureDir) + '" placeholder="例如：00-inbox" class="' + (eff.fieldErrors.captureDir ? 'invalid' : '') + '">' +
+                      (eff.fieldErrors.captureDir ? '<span class="field-err">' + eff.fieldErrors.captureDir + '</span>' : '') +
+                    '</div>' +
+                    '<div class="field">' +
+                      '<label>收件箱剪藏目录<span class="hint">须位于原料区</span></label>' +
+                      '<input type="text" data-s2-field="clipsDir" value="' + esc(state.s2Fields.clipsDir) + '" placeholder="例如：00-inbox/clips" class="' + (eff.fieldErrors.clipsDir ? 'invalid' : '') + '">' +
+                      (eff.fieldErrors.clipsDir ? '<span class="field-err">' + eff.fieldErrors.clipsDir + '</span>' : '') +
+                    '</div>' +
+                    '<div class="field">' +
+                      '<label>普通新页落点目录<span class="hint">领域分桶建议单一落点</span></label>' +
+                      '<input type="text" data-s2-field="newPageDir" value="' + esc(state.s2Fields.newPageDir) + '" placeholder="例如：70-knowledge/_wikra" class="' + (eff.fieldErrors.newPageDir ? 'invalid' : '') + '">' +
+                      (eff.fieldErrors.newPageDir
+                        ? '<span class="field-err">' + eff.fieldErrors.newPageDir + '</span>'
+                        : '<span class="field-help">AI 新建普通知识页统一落此目录，不自动猜测领域分桶</span>') +
+                    '</div>' +
+                    '<div class="field">' +
+                      '<label><span>决策类新页定向目录</span><button type="button" class="btn quiet xs" data-act="s2-clear-type" data-type-key="decision">留空回落</button></label>' +
+                      '<input type="text" data-s2-type="decision" value="' + esc(state.s2Fields.typeDirs.decision) + '" placeholder="例如：30-decisions" class="' + (eff.fieldErrors.type_decision ? 'invalid' : '') + '">' +
+                      (eff.fieldErrors.type_decision
+                        ? '<span class="field-err">' + eff.fieldErrors.type_decision + '</span>'
+                        : '<span class="field-help">同时作为原位元信息体检的决策类型唯一映射依据</span>') +
+                    '</div>' +
+                    '<div class="field full">' +
+                      '<div class="row-between">' +
+                        '<span class="hint">其他类型定向目录（概念 / 实体 / 综合，留空默认回落普通新页落点）</span>' +
+                        '<button type="button" class="btn quiet xs" data-act="s2-toggle-extra-types">' +
+                          icon(showExtraTypes ? 'chevronDown' : 'chevronRight', 'sm') +
+                          (showExtraTypes ? ' 收起其他类型' : ' 展开其他类型（概念 / 实体 / 综合）') +
+                        '</button>' +
+                      '</div>' +
+                      extraTypesHtml +
+                    '</div>' +
+                    '<div class="field full">' +
+                      '<label><span>知识库规范文件（SCHEMA.md）</span>' + schemaFoundBtn + '</label>' +
+                      '<input type="text" data-s2-field="schemaPath" value="' + esc(state.s2Fields.schemaPath) + '" placeholder="选填，例如：70-knowledge/SCHEMA.md" class="' + (eff.fieldErrors.schemaPath ? 'invalid' : '') + '">' +
+                      (eff.fieldErrors.schemaPath ? '<span class="field-err">' + eff.fieldErrors.schemaPath + '</span>' : '') +
+                    '</div>' +
+                    '<div class="field">' +
+                      '<label><span>目录总览页（可选）</span><button type="button" class="btn quiet xs" data-act="s2-clear-field" data-target="indexPath">留空关闭</button></label>' +
+                      '<input type="text" data-s2-field="indexPath" value="' + esc(state.s2Fields.indexPath) + '" placeholder="留空则关闭自动目录页维护" class="' + (eff.fieldErrors.indexPath ? 'invalid' : '') + '">' +
+                      (eff.fieldErrors.indexPath ? '<span class="field-err">' + eff.fieldErrors.indexPath + '</span>' : '<span class="field-help">' + (state.s2Fields.indexPath ? '已开启托管目录总览' : '已关闭（不自动生成或校验目录总览页）') + '</span>') +
+                    '</div>' +
+                    '<div class="field">' +
+                      '<label><span>整理日志页（可选）</span><button type="button" class="btn quiet xs" data-act="s2-clear-field" data-target="logPath">留空关闭</button></label>' +
+                      '<input type="text" data-s2-field="logPath" value="' + esc(state.s2Fields.logPath) + '" placeholder="留空则关闭自动整理日志页" class="' + (eff.fieldErrors.logPath ? 'invalid' : '') + '">' +
+                      (eff.fieldErrors.logPath ? '<span class="field-err">' + eff.fieldErrors.logPath + '</span>' : '<span class="field-help">' + (state.s2Fields.logPath ? '已开启整理日志追加' : '已关闭（不自动写入日志页）') + '</span>') +
+                    '</div>' +
+                  '</div>' +
+                '</div>' +
+
+                '<div class="section-box" style="background:var(--surface-raised);">' +
+                  '<div class="row-between">' +
+                    '<strong style="font-size:13px;">保存前生效预览</strong>' +
+                    '<span class="hint">实时反映上方修改，确认无误后再写入 .wikra/config.json</span>' +
+                  '</div>' +
+                  '<div class="preview-grid">' +
+                    '<div class="preview-cell">' +
+                      '<span class="preview-cell-title">AI 可整理的知识目录</span>' +
+                      '<div class="preview-chips">' + wikiChips + '</div>' +
+                    '</div>' +
+                    '<div class="preview-cell">' +
+                      '<span class="preview-cell-title">新页写入落点</span>' +
+                      '<div class="preview-chips" style="font-size:12px;">' + destSummary + '</div>' +
+                    '</div>' +
+                    '<div class="preview-cell">' +
+                      '<span class="preview-cell-title">外部 MCP 默认可见范围</span>' +
+                      '<div class="preview-chips">' + mcpScopeHtml + '</div>' +
+                    '</div>' +
+                    '<div class="preview-cell">' +
+                      '<span class="preview-cell-title">彻底屏蔽目录（不检索、不扫描、不暴露）</span>' +
+                      '<div class="preview-chips">' + excludeChips + '</div>' +
+                    '</div>' +
+                  '</div>' +
+                '</div>' +
+              '</div>' +
+
+              '<div class="modal-foot">' +
+                '<span class="hint">配置保存在 <code class="mono">.wikra/config.json</code>，不移动文件也不修改原件</span>' +
+                '<div class="row-flex">' +
+                  (isDirty ? '<button type="button" class="btn quiet sm" data-act="s2-reset">恢复已保存配置</button>' : '') +
+                  '<button type="button" class="btn sm" data-s2-view="card5">返回设置</button>' +
+                  '<button type="button" class="btn primary sm" data-act="s2-save" ' + (eff.hasBlockers ? 'disabled' : '') + '>保存目录配置</button>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+
+      function renderSettingsCard5(eff) {
+        return (
+          '<div class="modal-stage-bg">' +
+            '<div class="modal-card" style="width:min(760px,100%);">' +
+              '<div class="modal-head">' +
+                '<strong style="font-size:14px;">设置 · 5. 全局快捷键与当前知识库（增量升级预览）</strong>' +
+                '<span class="pill">SettingsModal.vue 卡片 5</span>' +
+              '</div>' +
+              '<div class="modal-body">' +
+                '<section class="setting-card">' +
+                  '<div class="row-between">' +
+                    '<strong>5. 全局快捷键与当前知识库</strong>' +
+                    '<span class="pill ' + (eff.wikiRoots.length ? 'success' : 'info') + '">' +
+                      (eff.wikiRoots.length ? '已配置（.wikra/config.json）' : '仅本地浏览') +
+                    '</span>' +
+                  '</div>' +
+                  '<div class="form-grid">' +
+                    '<div class="field"><label>随手记全局热键</label><input type="text" value="Win + Alt + N" readonly></div>' +
+                    '<div class="field"><label>当前知识库目录</label><input type="text" value="D:\\Vault\\outter-brain" readonly></div>' +
+                  '</div>' +
+                  '<div class="section-box" style="margin-top:4px;">' +
+                    '<div class="row-between">' +
+                      '<strong style="font-size:12.5px;">目录角色与写入落点</strong>' +
+                      '<button type="button" class="btn primary sm" data-s2-view="modal">配置目录角色</button>' +
+                    '</div>' +
+                    '<div class="preview-grid">' +
+                      '<div class="preview-cell"><span class="preview-cell-title">知识目录（AI 可整理）</span><div class="preview-chips">' +
+                        (eff.wikiRoots.length ? eff.wikiRoots.map(function (p) { return '<span class="path-chip wiki">' + esc(p) + '/</span>'; }).join('') : '<span class="hint">尚未指定（仅本地浏览）</span>') +
+                      '</div></div>' +
+                      '<div class="preview-cell"><span class="preview-cell-title">原料目录（只读原件）</span><div class="preview-chips">' +
+                        (eff.rawDirs.length ? eff.rawDirs.map(function (p) { return '<span class="path-chip raw">' + esc(p) + '/</span>'; }).join('') : '<span class="hint">未指定</span>') +
+                      '</div></div>' +
+                      '<div class="preview-cell"><span class="preview-cell-title">人工保留目录</span><div class="preview-chips">' +
+                        eff.humanDirs.slice(0, 4).map(function (p) { return '<span class="path-chip">' + esc(p) + '/</span>'; }).join('') +
+                        '<span class="hint">及其他未指定目录</span>' +
+                      '</div></div>' +
+                      '<div class="preview-cell"><span class="preview-cell-title">彻底屏蔽目录</span><div class="preview-chips">' +
+                        eff.excludeDirs.map(function (p) { return '<span class="path-chip exclude">' + esc(p) + '</span>'; }).join('') +
+                      '</div></div>' +
+                    '</div>' +
+                  '</div>' +
+                '</section>' +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+
+      // ======================================================================
+      // Render Scene 3: Organize Entry + MetadataBackfillModal (B4 & B5)
+      // ======================================================================
+      function getScopedMetadata() {
+        const scopedAll = state.s3Candidates.filter(function (c) {
+          return state.s3Scope === 'all' || c.root === state.s3Scope;
+        });
+        const pendingBackfillable = scopedAll.filter(function (c) { return c.backfillable && !c.applied; });
+        const manualOnly = scopedAll.filter(function (c) { return !c.backfillable; });
+        const skipped = SKIPPED_METADATA_PAGES.filter(function (sk) {
+          return state.s3Scope === 'all' || sk.root === state.s3Scope;
+        });
+        const checkedPending = pendingBackfillable.filter(function (c) {
+          return c.suggestions.some(function (s) { return s.checked; });
+        });
+        return {
+          scopedAll: scopedAll,
+          pendingBackfillable: pendingBackfillable,
+          manualOnly: manualOnly,
+          skipped: skipped,
+          checkedPending: checkedPending,
+        };
+      }
+
+      function renderScene3() {
+        const scoped = getScopedMetadata();
+        const totalPendingAll = state.s3Candidates.filter(function (c) { return c.backfillable && !c.applied; }).length;
+
+        const subbar =
+          '<div class="demo-subbar">' +
+            '<div class="row-flex">' +
+              '<span class="demo-subbar-label">场景 3 状态切换：</span>' +
+              '<button type="button" class="demo-chip ' + (state.s3SubView === 'modal' && state.s3Mode === 'default' ? 'active' : '') + '" data-s3-mode="default">默认体检结果（含无页头与跳过页）</button>' +
+              '<button type="button" class="demo-chip ' + (state.s3SubView === 'modal' && state.s3Mode === 'conflict' ? 'active' : '') + '" data-s3-mode="conflict">外部并发修改（整批零写入）</button>' +
+              '<button type="button" class="demo-chip ' + (state.s3SubView === 'modal' && state.s3Mode === 'empty' ? 'active' : '') + '" data-s3-mode="empty">零待补齐项（空态）</button>' +
+              '<button type="button" class="demo-chip ' + (state.s3SubView === 'organize_entry' ? 'active' : '') + '" data-s3-view="organize_entry">整理中心入口预览</button>' +
+            '</div>' +
+            '<span class="hint">筛选与提交范围严格同步；右栏差异预览随滚动固定可见</span>' +
+          '</div>';
+
+        if (state.s3SubView === 'organize_entry') {
+          const entryBtnLabel = state.s3ScannedInSession && totalPendingAll > 0
+            ? '元信息体检 (' + totalPendingAll + ')'
+            : '元信息体检';
+          return (
+            subbar +
+            '<div class="modal-stage-bg">' +
+              '<div class="modal-card" style="width:min(760px,100%);">' +
+                '<div class="modal-head">' +
+                  '<strong style="font-size:14px;">整理中心 · 卡片 2「知识库体检」按需入口</strong>' +
+                  '<span class="pill">OrganizeView.vue 增量融入</span>' +
+                '</div>' +
+                '<div class="modal-body">' +
+                  '<div class="section-box">' +
+                    '<div class="row-between">' +
+                      '<div class="row-flex">' +
+                        icon('shield') +
+                        '<strong style="font-size:14px;">知识库体检</strong>' +
+                        '<span class="pill warning">0 项错误 · 1 项提醒</span>' +
+                      '</div>' +
+                      '<div class="row-flex">' +
+                        '<button type="button" class="btn sm" data-s3-view="modal">' + entryBtnLabel + '</button>' +
+                        '<button type="button" class="btn quiet sm">' + icon('refresh', 'sm') + ' 重新检查</button>' +
+                      '</div>' +
+                    '</div>' +
+                    '<p class="hint">进入整理页时不自动全量扫描页头，按钮默认仅显示「元信息体检」；点击扫描后仅在本次会话缓存展示待补齐数量。</p>' +
+                  '</div>' +
+                '</div>' +
+              '</div>' +
+            '</div>'
+          );
+        }
+
+        const visibleItems = scoped.pendingBackfillable.concat(scoped.manualOnly);
+        let activeDoc = visibleItems.find(function (c) { return c.path === state.s3SelectedPath; }) || visibleItems[0] || null;
+        if (activeDoc) state.s3SelectedPath = activeDoc.path;
+
+        let innerBodyHtml = '';
+        if (state.s3Mode === 'empty') {
+          innerBodyHtml =
+            '<div style="padding:36px 20px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:10px;">' +
+              '<span style="color:var(--success);">' + icon('check', 'lg') + '</span>' +
+              '<strong style="font-size:15px;">当前知识目录没有可自动补齐的元信息</strong>' +
+              '<p class="hint" style="max-width:460px;">已扫描 <code class="mono">30-decisions/</code> 与 <code class="mono">70-knowledge/</code> 下的全部普通页面。有 1 篇领域分桶页缺少页面类型，因无唯一类型映射，需人工按页补充。</p>' +
+              '<div class="row-flex" style="margin-top:4px;">' +
+                '<button type="button" class="btn sm" data-s3-mode="default">重新扫描</button>' +
+              '</div>' +
+            '</div>';
+        } else {
+          let leftHtml = '';
+          if (scoped.pendingBackfillable.length > 0) {
+            scoped.pendingBackfillable.forEach(function (item) {
+              const isSel = activeDoc && activeDoc.path === item.path;
+              const anyChecked = item.suggestions.some(function (s) { return s.checked; });
+              const fieldToggles = item.suggestions.map(function (s, idx) {
+                return (
+                  '<label class="meta-field-toggle ' + (s.checked ? 'checked' : '') + '" data-stop-prop="1">' +
+                    '<input type="checkbox" ' + (s.checked ? 'checked' : '') + ' data-meta-toggle="' + esc(item.path) + '" data-field-idx="' + idx + '">' +
+                    '<span>+ ' + esc(s.key) + ': ' + esc(s.value) + '</span>' +
+                  '</label>'
+                );
+              }).join('');
+              const noteLines = item.notes.map(function (n) {
+                return '<span class="hint" style="font-size:11.5px;">' + esc(n.field) + '：' + esc(n.text) + '</span>';
+              }).join('');
+
+              leftHtml +=
+                '<div class="meta-item ' + (isSel ? 'selected' : '') + '" data-meta-select="' + esc(item.path) + '">' +
+                  '<div class="row-between">' +
+                    '<div class="row-flex" style="min-width:0;flex:1;">' +
+                      '<input type="checkbox" ' + (anyChecked ? 'checked' : '') + ' data-meta-page-toggle="' + esc(item.path) + '" style="accent-color:var(--accent);cursor:pointer;">' +
+                      '<strong style="font-size:12.5px;">' + esc(item.title) + '</strong>' +
+                      (!item.hasFrontmatter ? '<span class="pill info">新建页头</span>' : '') +
+                    '</div>' +
+                    '<span class="pill">' + esc(item.root) + '/</span>' +
+                  '</div>' +
+                  '<span class="mono hint" style="font-size:11px;word-break:break-all;">' + esc(item.path) + '</span>' +
+                  '<div class="row-flex">' + fieldToggles + '</div>' +
+                  noteLines +
+                '</div>';
+            });
+          } else {
+            leftHtml +=
+              '<div class="notice success">' +
+                '当前筛选范围内已无待补齐页面（已写入项可通过上方整理记录一键撤销）。' +
+              '</div>';
+          }
+
+          if (scoped.manualOnly.length > 0) {
+            leftHtml += '<div class="hint" style="font-weight:600;margin-top:4px;">仅提醒缺项（无唯一规则，不自动补写）</div>';
+            scoped.manualOnly.forEach(function (item) {
+              const isSel = activeDoc && activeDoc.path === item.path;
+              leftHtml +=
+                '<div class="meta-item readonly ' + (isSel ? 'selected' : '') + '" data-meta-select="' + esc(item.path) + '">' +
+                  '<div class="row-between">' +
+                    '<strong style="font-size:12.5px;">' + esc(item.title) + '</strong>' +
+                    '<button type="button" class="btn quiet xs" data-act="s3-open-page" data-title="' + esc(item.title) + '">打开页面</button>' +
+                  '</div>' +
+                  '<span class="mono hint" style="font-size:11px;word-break:break-all;">' + esc(item.path) + '</span>' +
+                  item.notes.map(function (n) {
+                    return '<span class="hint" style="font-size:11.5px;">' + esc(n.field) + '：' + esc(n.text) + '</span>';
+                  }).join('') +
+                '</div>';
+            });
+          }
+
+          // Skipped collapsible summary (synced with scope filter!)
+          leftHtml +=
+            '<div class="skip-accordion">' +
+              '<button type="button" class="skip-head" data-act="s3-toggle-skip">' +
+                '<span class="row-flex">' + icon(state.s3SkipExpanded ? 'chevronDown' : 'chevronRight', 'sm') + '<span>当前范围已安全跳过 ' + scoped.skipped.length + ' 篇特殊页面（点击展开原因）</span></span>' +
+                '<span class="pill">保护机制</span>' +
+              '</button>' +
+              (state.s3SkipExpanded
+                ? '<div class="skip-body">' +
+                    scoped.skipped.map(function (sk) {
+                      return (
+                        '<div class="skip-row">' +
+                          '<div class="row-between">' +
+                            '<span class="mono" style="word-break:break-all;">' + esc(sk.path) + '</span>' +
+                            '<span class="pill ' + sk.tone + '">' + esc(sk.badge) + '</span>' +
+                          '</div>' +
+                          '<span class="hint">' + esc(sk.detail) + '</span>' +
+                        '</div>'
+                      );
+                    }).join('') +
+                  '</div>'
+                : '') +
+            '</div>';
+
+          // Right pane: Local Frontmatter Diff (supports BOTH existing frontmatter & no-frontmatter new block!)
+          let rightHtml = '';
+          if (activeDoc) {
+            let lineNo = 1;
+            let diffLinesHtml = '';
+            const checkedSug = activeDoc.suggestions.filter(function (s) { return s.checked; });
+
+            if (!activeDoc.hasFrontmatter) {
+              // No existing frontmatter: show newly inserted --- block above line 1 of body!
+              if (checkedSug.length > 0) {
+                diffLinesHtml +=
+                  '<div class="fm-diff-line add"><span class="fm-ln">' + (lineNo++) + '</span><span class="fm-sign">+</span><span>---</span></div>';
+                checkedSug.forEach(function (s) {
+                  diffLinesHtml +=
+                    '<div class="fm-diff-line add"><span class="fm-ln">' + (lineNo++) + '</span><span class="fm-sign">+</span><span>' + esc(s.key + ': ' + s.value) + '</span></div>';
+                });
+                diffLinesHtml +=
+                  '<div class="fm-diff-line add"><span class="fm-ln">' + (lineNo++) + '</span><span class="fm-sign">+</span><span>---</span></div>' +
+                  '<div class="fm-diff-line add"><span class="fm-ln">' + (lineNo++) + '</span><span class="fm-sign">+</span><span></span></div>';
+              }
+              activeDoc.bodyLines.forEach(function (bLine) {
+                diffLinesHtml +=
+                  '<div class="fm-diff-line"><span class="fm-ln">' + (lineNo++) + '</span><span class="fm-sign"> </span><span>' + esc(bLine) + '</span></div>';
+              });
+            } else {
+              activeDoc.frontmatterLines.forEach(function (ln) {
+                diffLinesHtml +=
+                  '<div class="fm-diff-line ' + (ln.kind === 'comment' ? 'comment' : '') + '">' +
+                    '<span class="fm-ln">' + (lineNo++) + '</span>' +
+                    '<span class="fm-sign"> </span>' +
+                    '<span>' + esc(ln.text) + '</span>' +
+                  '</div>';
+              });
+              checkedSug.forEach(function (s) {
+                diffLinesHtml +=
+                  '<div class="fm-diff-line add">' +
+                    '<span class="fm-ln">' + (lineNo++) + '</span>' +
+                    '<span class="fm-sign">+</span>' +
+                    '<span>' + esc(s.key + ': ' + s.value) + '</span>' +
+                  '</div>';
+              });
+              diffLinesHtml +=
+                '<div class="fm-diff-line">' +
+                  '<span class="fm-ln">' + (lineNo++) + '</span>' +
+                  '<span class="fm-sign"> </span>' +
+                  '<span>---</span>' +
+                '</div>';
+            }
+
+            const fidelityPills = activeDoc.fidelity.map(function (f) {
+              return '<span class="pill success">' + esc(f) + '</span>';
+            }).join('');
+
+            const modeBadge = !activeDoc.backfillable
+              ? '只读提醒'
+              : activeDoc.hasFrontmatter
+                ? '仅补充页头字段'
+                : '文件开头新建页头';
+
+            const explainNotes = activeDoc.notes.length > 0
+              ? '<div class="notice" style="margin-top:2px;">' +
+                  '<strong>以下字段需手动补充：</strong><br>' +
+                  activeDoc.notes.map(function (n) {
+                    return '<span class="mono">' + esc(n.field) + '</span>：' + esc(n.text);
+                  }).join('<br>') +
+                '</div>'
+              : '';
+
+            rightHtml =
+              '<div class="fm-diff-box">' +
+                '<div class="fm-diff-head">' +
+                  '<div class="row-between">' +
+                    '<strong style="font-size:13px;">局部页头差异预览：' + esc(activeDoc.title) + '</strong>' +
+                    '<span class="pill">' + modeBadge + '</span>' +
+                  '</div>' +
+                  '<span class="mono hint" style="font-size:11px;word-break:break-all;">' + esc(activeDoc.path) + '</span>' +
+                  '<div class="row-flex">' + fidelityPills + '</div>' +
+                '</div>' +
+                '<div class="fm-diff-code">' + diffLinesHtml + '</div>' +
+              '</div>' +
+              explainNotes +
+              (activeDoc.hasFrontmatter
+                ? '<div class="notice" style="font-size:11.5px;">' +
+                    '<span class="hint">正文首段预览（完全不触碰）：</span><br>' +
+                    '<span style="white-space:pre-wrap;color:var(--text-secondary);">' + esc(activeDoc.bodyLines.join('\n')) + '</span>' +
+                  '</div>'
+                : '');
+          } else {
+            rightHtml = '<div class="notice">当前筛选范围内没有需要预览差异的页面。</div>';
+          }
+
+          innerBodyHtml =
+            (state.s3Mode === 'conflict'
+              ? '<div class="notice error row-between" role="alert">' +
+                  '<span><strong>外部并发修改，本次整批零写入：</strong>检测到《API 网关拆分决策》刚刚在外部被修改（或目录配置版本已变更），为防覆盖你的编辑，未写入任何文件。</span>' +
+                  '<button type="button" class="btn danger-outline xs" data-s3-mode="default">重新扫描刷新</button>' +
+                '</div>'
+              : '') +
+            (state.s3Changeset
+              ? '<div class="cs-feedback-card" role="status">' +
+                  '<div class="row-between">' +
+                    '<strong>已完成补齐 · 整理记录 #' + esc(state.s3Changeset.id) + '</strong>' +
+                    '<div class="row-flex">' +
+                      '<span class="pill success">触发：原位元信息补齐</span>' +
+                      '<button type="button" class="btn xs" data-act="s3-revert-cs">' + icon('undo', 'sm') + ' 模拟按页撤销</button>' +
+                    '</div>' +
+                  '</div>' +
+                  '<span class="hint">已更新 ' + state.s3Changeset.paths.length + ' 篇页头，原有注释与插件字段完整保留。</span>' +
+                '</div>'
+              : '') +
+            '<div class="row-between">' +
+              '<div class="segmented">' +
+                '<button type="button" class="' + (state.s3Scope === 'all' ? 'active' : '') + '" data-s3-scope="all">全部知识目录</button>' +
+                '<button type="button" class="' + (state.s3Scope === '30-decisions' ? 'active' : '') + '" data-s3-scope="30-decisions">30-decisions/</button>' +
+                '<button type="button" class="' + (state.s3Scope === '70-knowledge' ? 'active' : '') + '" data-s3-scope="70-knowledge">70-knowledge/</button>' +
+              '</div>' +
+              '<div class="row-flex">' +
+                '<button type="button" class="btn quiet xs" data-act="s3-select-all" ' + (scoped.pendingBackfillable.length === 0 ? 'disabled' : '') + '>全选当前范围</button>' +
+                '<button type="button" class="btn quiet xs" data-act="s3-clear-all" ' + (scoped.pendingBackfillable.length === 0 ? 'disabled' : '') + '>取消全选</button>' +
+              '</div>' +
+            '</div>' +
+            '<div class="meta-split">' +
+              '<div class="meta-list-col">' + leftHtml + '</div>' +
+              '<div class="meta-diff-col">' + rightHtml + '</div>' +
+            '</div>';
+        }
+
+        const applyCount = state.s3Mode === 'default' ? scoped.checkedPending.length : 0;
+
+        return (
+          subbar +
+          '<div class="modal-stage-bg">' +
+            '<div class="modal-card wide">' +
+              '<div class="modal-head">' +
+                '<div class="row-flex">' +
+                  '<strong style="font-size:14px;">原位元信息体检与补齐</strong>' +
+                  '<span class="pill accent">仅限有效知识目录普通页</span>' +
+                '</div>' +
+                '<button type="button" class="icon-btn" data-s3-view="organize_entry" aria-label="返回整理页">' + icon('close', 'sm') + '</button>' +
+              '</div>' +
+
+              '<div class="modal-body">' +
+                '<div class="notice info">' +
+                  '仅检查当前知识目录（<code class="mono">30-decisions/</code>、<code class="mono">70-knowledge/</code>）下的普通页面。只补齐具备唯一目录类型映射或合法公历 <code class="mono">YYYY-MM-DD</code> 文件名前缀的字段，不猜测页面类型、不采用文件修改时间。' +
+                '</div>' +
+                innerBodyHtml +
+              '</div>' +
+
+              '<div class="modal-foot">' +
+                '<span class="hint">将作为常规整理记录写入，随时可在整理历史中按页撤销</span>' +
+                '<div class="row-flex">' +
+                  '<button type="button" class="btn sm" data-s3-view="organize_entry">取消</button>' +
+                  '<button type="button" class="btn primary sm" data-act="s3-apply" ' + (applyCount === 0 ? 'disabled' : '') + '>应用所选补齐（' + applyCount + ' 篇）</button>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+
+      // ======================================================================
+      // Render Scene 4: 230px Narrow Sidebar + Settings Card 6 (N1 & B5)
+      // ======================================================================
+      const S4_WIKI_AND_HUMAN_TREE = [
+        {
+          kind: 'folder', key: '30-decisions', name: '30-decisions', count: 16, zone: 'wiki', depth: 0,
+          children: [
+            { kind: 'file', path: '30-decisions/2026-08-14-api-gateway-split.md', name: 'API 网关拆分决策', zone: 'wiki', depth: 1 },
+            { kind: 'file', path: '30-decisions/2026-07-01-second-brain-reset.md', name: '个人知识库目录重构原则', zone: 'wiki', depth: 1 },
+          ],
+        },
+        {
+          kind: 'folder', key: '70-knowledge', name: '70-knowledge', count: 83, zone: 'wiki', depth: 0,
+          children: [
+            {
+              kind: 'folder', key: '70-knowledge/architecture', name: 'architecture', count: 21, zone: 'wiki', depth: 1,
+              children: [
+                { kind: 'file', path: '70-knowledge/architecture/2026-09-03-event-bus-design.md', name: '端侧事件总线设计笔记', zone: 'wiki', depth: 2 },
+              ],
+            },
+            { kind: 'folder', key: '70-knowledge/drafts', name: 'drafts', count: 9, zone: 'human', showHumanTag: true, depth: 1, children: [] },
+          ],
+        },
+        { kind: 'folder', key: '10-people', name: '10-people', count: 19, zone: 'human', showHumanTag: true, depth: 0, children: [] },
+        {
+          kind: 'folder', key: '20-projects', name: '20-projects', count: 64, zone: 'human', showHumanTag: true, depth: 0,
+          children: [
+            { kind: 'file', path: '20-projects/2026-q4-wealth-workbench-client-architecture-review.md', name: '2026-q4-wealth-workbench-client-architecture-review', zone: 'human', depth: 1 },
+            { kind: 'file', path: '20-projects/README.md', name: 'README', zone: 'human', depth: 1 },
+          ],
+        },
+        { kind: 'folder', key: '50-work', name: '50-work', count: 25, zone: 'human', showHumanTag: true, depth: 0, children: [] },
+        { kind: 'folder', key: '60-logs', name: '60-logs', count: 112, zone: 'human', showHumanTag: true, depth: 0, children: [] },
+        { kind: 'file', path: 'README.md', name: 'README（知识库入口说明）', zone: 'human', showHumanTag: true, depth: 0 },
+      ];
+
+      const S4_RAW_TREE = [
+        {
+          kind: 'folder', key: '00-inbox', name: '00-inbox', count: 28, zone: 'raw', depth: 0,
+          children: [
+            { kind: 'file', path: '00-inbox/2026-11-29-1420-quick-note.md', name: '下午架构评审速记', zone: 'raw', rawKind: 'note', depth: 1 },
+            { kind: 'file', path: '00-inbox/clips/llm-wiki-architecture-digest.md', name: 'LLM Wiki 增量编译模式摘录', zone: 'raw', rawKind: 'clip', depth: 1 },
+          ],
+        },
+        { kind: 'folder', key: '50-work/work-weekly', name: '50-work/work-weekly', count: 22, zone: 'raw', depth: 0, children: [] },
+        { kind: 'folder', key: '90-raw', name: '90-raw', count: 35, zone: 'raw', depth: 0, children: [] },
+      ];
+
+      function renderGuides(depth) {
+        const clamped = Math.min(depth, 3);
+        let g = '';
+        for (let lvl = 1; lvl <= clamped; lvl++) {
+          g += '<span class="tree-guide" aria-hidden="true" style="left:' + ((lvl - 1) * 12 + 12) + 'px;"></span>';
+        }
+        return g;
+      }
+
+      function renderS4Nodes(nodes, query, wikiOnly) {
+        let html = '';
+        const q = (query || '').trim().toLowerCase();
+        nodes.forEach(function (n) {
+          // N1: In '知识页' filter, hide all human dirs & human-override subdirs!
+          if (wikiOnly && n.zone !== 'wiki') return;
+          if (n.kind === 'folder') {
+            const expanded = q ? true : Boolean(state.s4Expanded[n.key]);
+            const childHtml = expanded && n.children && n.children.length ? renderS4Nodes(n.children, q, wikiOnly) : '';
+            if (q && n.name.toLowerCase().indexOf(q) === -1 && !childHtml) return;
+            const pad = 6 + Math.min(n.depth, 3) * 12;
+            html +=
+              '<button type="button" class="tree-row tree-folder" style="padding-left:' + pad + 'px;" title="' + esc(n.key) + '/" data-s4-folder="' + esc(n.key) + '">' +
+                renderGuides(n.depth) +
+                icon(expanded ? 'chevronDown' : 'chevronRight', 'sm') +
+                icon(expanded ? 'folderOpen' : 'folder', 'sm') +
+                '<span class="tree-label">' + esc(n.name) + '</span>' +
+                (n.showHumanTag ? '<span class="tree-tag-human">人工</span>' : '') +
+                '<span class="tree-count">' + n.count + '</span>' +
+              '</button>' +
+              childHtml;
+          } else {
+            if (q && n.name.toLowerCase().indexOf(q) === -1 && n.path.toLowerCase().indexOf(q) === -1) return;
+            const pad = 20 + Math.min(n.depth, 3) * 12;
+            const isActive = state.s4ActiveFile === n.path;
+            html +=
+              '<button type="button" class="tree-row tree-file ' + (isActive ? 'active' : '') + '" style="padding-left:' + pad + 'px;" title="' + esc(n.path) + '" data-s4-file="' + esc(n.path) + '">' +
+                renderGuides(n.depth) +
+                icon('file', 'sm') +
+                '<span class="tree-label">' + esc(n.name) + '</span>' +
+                (n.showHumanTag ? '<span class="tree-tag-human">人工</span>' : '') +
+                (n.rawKind === 'clip' ? '<span class="tree-tag-clip">藏</span>' : '') +
+              '</button>';
+          }
+        });
+        return html;
+      }
+
+      function renderScene4() {
+        const dpiCls = state.s4Dpi === 125 ? ' sidebar-dpi-125' : state.s4Dpi === 150 ? ' sidebar-dpi-150' : '';
+        const showWiki = state.s4Filter === 'all' || state.s4Filter === 'wiki';
+        const showRaw = state.s4Filter === 'all' || state.s4Filter === 'raw';
+        const wikiOnly = state.s4Filter === 'wiki';
+
+        const s4FolderKeys = ['30-decisions', '70-knowledge', '70-knowledge/architecture', '20-projects', '00-inbox'];
+        const allCollapsed = s4FolderKeys.every(function (k) { return !state.s4Expanded[k]; });
+
+        const activeZoneLabel =
+          state.s4ActiveFile.indexOf('30-decisions/') === 0 || state.s4ActiveFile.indexOf('70-knowledge/architecture/') === 0
+            ? '知识目录 · AI 可整理 / 外部共享可见'
+            : (state.s4ActiveFile.indexOf('00-inbox/') === 0 || state.s4ActiveFile.indexOf('90-raw/') === 0)
+              ? '只读原料目录 · AI 不可改写'
+              : '人工保留目录 · 仅本地浏览，AI 不改写、MCP 不可见';
+
+        let wikiSectionBody = '';
+        if (wikiOnly && state.s4EmptyWikiDemo) {
+          wikiSectionBody =
+            '<div style="padding:14px 8px;text-align:center;display:flex;flex-direction:column;gap:8px;align-items:center;">' +
+              '<span class="hint">当前尚未配置知识目录</span>' +
+              '<button type="button" class="btn active-toggle xs" data-jump="2">去配置目录角色</button>' +
+            '</div>';
+        } else {
+          wikiSectionBody = '<div class="tree-list">' + renderS4Nodes(S4_WIKI_AND_HUMAN_TREE, state.s4Query, wikiOnly) + '</div>';
+        }
+
+        // Settings Card 6 content based on state.s4McpMode
+        let mcpPolicyBanner = '';
+        if (state.s4McpMode === 'empty_wiki') {
+          mcpPolicyBanner =
+            '<div class="notice warning row-between" role="status">' +
+              '<span><strong>当前未配置知识目录，已暂停外部读取（外部 Agent 读不到任何文件）。</strong>请先声明至少一个知识目录以启用只读共享。</span>' +
+              '<button type="button" class="btn sm" data-jump="2">去配置目录角色</button>' +
+            '</div>';
+        } else if (state.s4McpMode === 'corrupt') {
+          mcpPolicyBanner =
+            '<div class="notice error row-between" role="alert">' +
+              '<span><strong>当前配置文件异常（<code class="mono">.wikra/config.json</code>），已暂停外部读取（仅保留连接握手）。</strong>请修复配置后恢复访问。</span>' +
+              '<button type="button" class="btn danger-outline sm" data-act="s4-open-repair">打开配置修复</button>' +
+            '</div>';
+        } else {
+          mcpPolicyBanner =
+            '<div class="notice" style="display:flex;flex-direction:column;gap:5px;">' +
+              '<div class="row-flex">' +
+                '<strong style="color:var(--text);">默认对外可见知识目录：</strong>' +
+                '<span class="path-chip wiki">30-decisions/</span>' +
+                '<span class="path-chip wiki">70-knowledge/</span>' +
+                '<span class="hint">（含页内已有逐字短引）</span>' +
+              '</div>' +
+              '<span>外部 Agent 看不到未勾选的原料目录、人工保留目录（如 <code class="mono">10-people/</code>、<code class="mono">20-projects/</code>）、屏蔽目录、<code class="mono">.wikra/</code> 与凭据。</span>' +
+            '</div>';
+        }
+
+        const rawDirsForAllow = [
+          { path: '00-inbox', count: 28, isCapture: true },
+          { path: '00-inbox/clips', count: 14, isCapture: false },
+          { path: '90-raw', count: 35, isCapture: false },
+          { path: '50-work/work-weekly', count: 22, isCapture: false },
+        ];
+
+        const snippets = {
+          claudeCli: 'claude mcp add --transport stdio wikra -- "C:\\Program Files\\Wikra\\wikra-mcp.exe" --vault "D:\\Vault\\outter-brain"',
+          mcpJson: '{\n  "mcpServers": {\n    "wikra": {\n      "command": "C:\\\\Program Files\\\\Wikra\\\\wikra-mcp.exe",\n      "args": ["--vault", "D:\\\\Vault\\\\outter-brain"]\n    }\n  }\n}',
+          codexToml: '[mcp_servers.wikra]\ncommand = "C:\\\\Program Files\\\\Wikra\\\\wikra-mcp.exe"\nargs = ["--vault", "D:\\\\Vault\\\\outter-brain"]',
+        };
+
+        // B5: Hide/disable raw allowlist & save button when no wiki configured or config abnormal
+        const rawAllowSection = state.s4McpMode === 'configured'
+          ? '<div style="display:flex;flex-direction:column;gap:8px;">' +
+              '<strong style="font-size:12.5px;">允许外部 Agent 读取的原文目录（多原料目录动态聚合）</strong>' +
+              '<div class="raw-allow-list">' +
+                rawDirsForAllow.map(function (rd) {
+                  const checked = state.s4RawAllow.indexOf(rd.path) !== -1;
+                  return (
+                    '<label class="raw-allow-item ' + (checked ? 'checked' : '') + '">' +
+                      '<input type="checkbox" ' + (checked ? 'checked' : '') + ' data-s4-raw="' + esc(rd.path) + '">' +
+                      '<div style="min-width:0;display:flex;flex-direction:column;gap:3px;flex:1;">' +
+                        '<div class="row-flex">' +
+                          '<span class="mono" style="font-size:12px;font-weight:600;word-break:break-all;">' + esc(rd.path) + '</span>' +
+                          '<span class="pill">' + rd.count + ' 篇</span>' +
+                          (rd.isCapture ? '<span class="pill warning">随手记目录</span>' : '') +
+                        '</div>' +
+                        '<span class="hint">' + (rd.isCapture ? '私人随手记 · 建议保持关闭' : '原料目录 · 默认对外部 Agent 不可见') + '</span>' +
+                      '</div>' +
+                    '</label>'
+                  );
+                }).join('') +
+              '</div>' +
+              '<div class="row-between">' +
+                '<span class="hint">' + (state.s4RawAllow.length === 0 ? '当前策略：仅已配置知识目录（未放开任何原文目录）' : '当前策略：已配置知识目录 + 已放开 ' + state.s4RawAllow.length + ' 个原文目录') + '</span>' +
+                '<button type="button" class="btn primary sm" data-act="s4-save-allow">保存目录授权</button>' +
+              '</div>' +
+            '</div>'
+          : '<div class="notice" style="color:var(--muted);">完成知识目录配置后，可在此按需放开指定原文目录给外部 Agent（当前已暂停外部读取，原文目录授权区不可操作）。</div>';
+
+        const mcpTestResultHtml = state.s4McpTested
+          ? (state.s4McpMode === 'configured'
+              ? '<span class="pill success">握手正常 · 协议 2025-11-25 · 可用工具 3 个（暴露 2 个知识目录）</span>'
+              : '<span class="pill warning">握手正常 · 已暂停外部读取（外部 Agent 读不到任何文件）</span>')
+          : '';
+
+        return (
+          '<div class="demo-subbar">' +
+            '<div class="row-flex">' +
+              '<span class="demo-subbar-label">左栏检验：</span>' +
+              '<button type="button" class="demo-chip ' + (state.s4Width === 230 ? 'active' : '') + '" data-s4-w="230">230px 窄栏</button>' +
+              '<button type="button" class="demo-chip ' + (state.s4Width === 215 ? 'active' : '') + '" data-s4-w="215">215px 极限</button>' +
+              '<button type="button" class="demo-chip ' + (state.s4Dpi === 100 ? 'active' : '') + '" data-s4-dpi="100">100%</button>' +
+              '<button type="button" class="demo-chip ' + (state.s4Dpi === 125 ? 'active' : '') + '" data-s4-dpi="125">125% 缩放</button>' +
+              '<button type="button" class="demo-chip ' + (state.s4Dpi === 150 ? 'active' : '') + '" data-s4-dpi="150">150% 缩放</button>' +
+              '<button type="button" class="demo-chip ' + (state.s4EmptyWikiDemo ? 'active' : '') + '" data-act="s4-toggle-empty-wiki">模拟空知识目录</button>' +
+            '</div>' +
+            '<div class="row-flex">' +
+              '<span class="demo-subbar-label">右侧共享态：</span>' +
+              '<button type="button" class="demo-chip ' + (state.s4McpMode === 'empty_wiki' ? 'active' : '') + '" data-s4-mcp="empty_wiki">未配置知识目录</button>' +
+              '<button type="button" class="demo-chip ' + (state.s4McpMode === 'corrupt' ? 'active' : '') + '" data-s4-mcp="corrupt">配置文件异常</button>' +
+              '<button type="button" class="demo-chip ' + (state.s4McpMode === 'configured' ? 'active' : '') + '" data-s4-mcp="configured">已配置 outter-brain</button>' +
+            '</div>' +
+          '</div>' +
+
+          '<div class="scene4-grid">' +
+            '<div class="sidebar-lab">' +
+              '<div class="row-between" style="width:' + state.s4Width + 'px;">' +
+                '<strong style="font-size:12.5px;">左栏目录树（' + state.s4Width + 'px）</strong>' +
+                '<span class="pill success" id="s4-overflow-pill">零溢出检测中</span>' +
+              '</div>' +
+              '<div class="sidebar-frame' + dpiCls + '" style="width:' + state.s4Width + 'px;" id="s4-sidebar-frame">' +
+                '<aside class="left-pane">' +
+                  '<div class="pane-header">' +
+                    '<div class="segmented">' +
+                      '<button type="button" class="' + (state.s4Filter === 'all' ? 'active' : '') + '" data-s4-filter="all">全部</button>' +
+                      '<button type="button" class="' + (state.s4Filter === 'wiki' ? 'active' : '') + '" data-s4-filter="wiki">知识页</button>' +
+                      '<button type="button" class="' + (state.s4Filter === 'raw' ? 'active' : '') + '" data-s4-filter="raw">原文</button>' +
+                    '</div>' +
+                    '<div class="pane-header-actions">' +
+                      '<button type="button" class="icon-btn" title="' + (allCollapsed ? '全部展开目录' : '全部折叠目录') + '" data-act="s4-toggle-collapse">' + icon(allCollapsed ? 'expandAll' : 'collapseAll', 'sm') + '</button>' +
+                      '<button type="button" class="icon-btn" title="新建知识页" data-act="s4-new">' + icon('plus', 'sm') + '</button>' +
+                    '</div>' +
+                  '</div>' +
+                  '<div class="tree-toolbar">' +
+                    '<div class="tree-filter-box">' +
+                      icon('search', 'sm') +
+                      '<input type="text" id="s4-search-input" value="' + esc(state.s4Query) + '" placeholder="筛选目录或文件…">' +
+                    '</div>' +
+                    '<button type="button" class="tree-sort-btn">名称</button>' +
+                  '</div>' +
+                  '<div class="tree-scroll" id="s4-tree-scroll">' +
+                    (showWiki
+                      ? '<section class="tree-section">' +
+                          '<div class="tree-section-head">' +
+                            icon('chevronDown', 'sm') +
+                            '<span class="tree-section-title">' + (wikiOnly ? '整理后的知识' : '知识与个人目录') + '</span>' +
+                            '<span class="tree-section-count">' + (wikiOnly ? (state.s4EmptyWikiDemo ? 0 : 99) : 319) + '</span>' +
+                          '</div>' +
+                          wikiSectionBody +
+                        '</section>'
+                      : '') +
+                    (showRaw
+                      ? '<section class="tree-section">' +
+                          '<div class="tree-section-head">' +
+                            icon('chevronDown', 'sm') +
+                            '<span class="tree-section-title">原始文件（3 个目录）</span>' +
+                            '<span class="tree-section-count">85</span>' +
+                          '</div>' +
+                          '<div class="tree-list">' + renderS4Nodes(S4_RAW_TREE, state.s4Query, false) + '</div>' +
+                        '</section>'
+                      : '') +
+                  '</div>' +
+                '</aside>' +
+              '</div>' +
+              '<div class="notice" style="width:' + state.s4Width + 'px;font-size:11.5px;word-break:break-all;">' +
+                '<div class="mono" style="color:var(--text);">' + esc(state.s4ActiveFile) + '</div>' +
+                '<div class="hint" style="margin-top:3px;">' + esc(activeZoneLabel) + '</div>' +
+              '</div>' +
+            '</div>' +
+
+            '<section class="setting-card">' +
+              '<div class="row-between">' +
+                '<strong>6. 外部 Agent 接入（只读 MCP 与 SKILL.md）</strong>' +
+                '<span class="pill ' + (state.s4McpMode === 'configured' ? 'success' : 'warning') + '">' +
+                  (state.s4McpMode === 'configured' ? '只读共享已就绪' : '已暂停外部读取') +
+                '</span>' +
+              '</div>' +
+
+              mcpPolicyBanner +
+
+              '<div class="mcp-status-box">' +
+                '<div class="row-between">' +
+                  '<div class="row-flex">' +
+                    '<strong style="font-size:12.5px;">本地只读服务程序</strong>' +
+                    '<span class="pill success">已就绪</span>' +
+                  '</div>' +
+                  '<button type="button" class="btn sm" data-act="s4-test-mcp">测试本地连接</button>' +
+                '</div>' +
+                '<div class="mono hint" style="word-break:break-all;">C:\\Program Files\\Wikra\\wikra-mcp.exe</div>' +
+                (mcpTestResultHtml ? '<div>' + mcpTestResultHtml + '</div>' : '') +
+              '</div>' +
+
+              rawAllowSection +
+
+              '<div style="display:flex;flex-direction:column;gap:8px;padding-top:8px;border-top:1px solid var(--line-subtle);">' +
+                '<div class="row-between">' +
+                  '<strong style="font-size:12.5px;">外部工具配置片段</strong>' +
+                  '<div class="segmented">' +
+                    '<button type="button" class="' + (state.s4SnippetTab === 'claudeCli' ? 'active' : '') + '" data-s4-snip="claudeCli">Claude Code CLI</button>' +
+                    '<button type="button" class="' + (state.s4SnippetTab === 'mcpJson' ? 'active' : '') + '" data-s4-snip="mcpJson">JSON</button>' +
+                    '<button type="button" class="' + (state.s4SnippetTab === 'codexToml' ? 'active' : '') + '" data-s4-snip="codexToml">Codex TOML</button>' +
+                  '</div>' +
+                '</div>' +
+                '<div class="mcp-code-wrap">' +
+                  '<div class="mcp-code-head">' +
+                    '<span>指向当前知识库根目录（配置变动下一请求自动生效）</span>' +
+                    '<button type="button" class="btn xs" data-act="s4-copy-snip">一键复制</button>' +
+                  '</div>' +
+                  '<pre class="mcp-code-pre">' + esc(snippets[state.s4SnippetTab]) + '</pre>' +
+                '</div>' +
+              '</div>' +
+
+              '<div class="row-between" style="padding-top:8px;border-top:1px solid var(--line-subtle);">' +
+                '<div style="min-width:0;flex:1;">' +
+                  '<div class="row-flex">' +
+                    '<strong style="font-size:12.5px;">Agent 使用说明（固定根目录 SKILL.md）</strong>' +
+                    '<span class="pill info">已导出（Vault 根）</span>' +
+                  '</div>' +
+                  '<div class="mono hint" style="margin-top:2px;word-break:break-all;">D:\\Vault\\outter-brain\\SKILL.md</div>' +
+                '</div>' +
+                '<button type="button" class="btn sm" data-act="s4-export-skill">更新 Vault 根 SKILL.md</button>' +
+              '</div>' +
+            '</section>' +
+          '</div>'
+        );
+      }
+
+      // ======================================================================
+      // Master Render & Event Delegation
+      // ======================================================================
+      function render() {
+        document.body.setAttribute('data-theme', state.theme);
+        document.getElementById('btn-theme').textContent = state.theme === 'slate' ? '切至浅色 Paper' : '切至深色 Slate';
+        document.getElementById('btn-viewport').textContent = state.narrow ? '恢复全宽视口' : '1100×700 窄视口';
+        document.getElementById('viewport-host').classList.toggle('narrow-mode', state.narrow);
+
+        document.querySelectorAll('.proto-tab').forEach(function (tab) {
+          tab.classList.toggle('active', tab.getAttribute('data-scene') === state.scene);
+        });
+
+        const frame = document.getElementById('app-frame');
+        if (state.scene === '1') frame.innerHTML = renderScene1();
+        else if (state.scene === '2') frame.innerHTML = renderScene2();
+        else if (state.scene === '3') frame.innerHTML = renderScene3();
+        else frame.innerHTML = renderScene4();
+
+        if (state.scene === '4') {
+          const scrollBox = document.getElementById('s4-tree-scroll');
+          const badge = document.getElementById('s4-overflow-pill');
+          if (scrollBox && badge) {
+            const overflow = scrollBox.scrollWidth > scrollBox.clientWidth + 1;
+            badge.className = 'pill ' + (overflow ? 'error' : 'success');
+            badge.textContent = overflow
+              ? '检测到横向溢出 (' + scrollBox.scrollWidth + '>' + scrollBox.clientWidth + ')'
+              : '零横向溢出 (' + scrollBox.clientWidth + 'px)';
+          }
+          const searchInput = document.getElementById('s4-search-input');
+          if (searchInput && document.activeElement !== searchInput) {
+            searchInput.addEventListener('input', function (e) {
+              state.s4Query = e.target.value;
+              const pos = e.target.selectionStart;
+              render();
+              const nextInp = document.getElementById('s4-search-input');
+              if (nextInp) {
+                nextInp.focus();
+                nextInp.setSelectionRange(pos, pos);
+              }
+            });
+          }
+        }
+      }
+
+      document.getElementById('app-frame').addEventListener('click', function (e) {
+        const target = e.target.closest('button, [data-meta-select], [data-stop-prop]');
+        if (!target) return;
+
+        if (target.hasAttribute('data-jump')) {
+          state.scene = target.getAttribute('data-jump');
+          if (state.scene === '3') state.s3ScannedInSession = true;
+          render();
+          return;
+        }
+
+        if (target.hasAttribute('data-s1')) {
+          state.s1Mode = target.getAttribute('data-s1');
+          state.s1Dismissed = false;
+          render();
+          return;
+        }
+
+        if (target.hasAttribute('data-s2-preset')) {
+          state.s2SubView = 'modal';
+          applyS2Preset(target.getAttribute('data-s2-preset'));
+          render();
+          return;
+        }
+        if (target.hasAttribute('data-s2-view')) {
+          state.s2SubView = target.getAttribute('data-s2-view');
+          render();
+          return;
+        }
+        if (target.hasAttribute('data-dir-expand')) {
+          const p = target.getAttribute('data-dir-expand');
+          const d = getDirByPath(p);
+          if (d && effectiveRoleOf(d) !== 'exclude') {
+            state.s2Expanded[p] = !state.s2Expanded[p];
+            render();
+          }
+          return;
+        }
+        if (target.hasAttribute('data-dir-role')) {
+          const p = target.getAttribute('data-dir-role');
+          const r = target.getAttribute('data-role');
+          const d = getDirByPath(p);
+          if (d) {
+            const parentObj = getParentDir(d);
+            if (parentObj) {
+              const pEff = effectiveRoleOf(parentObj);
+              // B2: Matching parent resets child to inherit (role: null)
+              d.role = (r === pEff) ? null : r;
+            } else {
+              d.role = r;
+              if (r === 'exclude') {
+                state.s2Expanded[d.path] = false;
+              }
+              // Normalize children to prevent invalid or redundant overrides
+              state.s2Dirs.forEach(function (child) {
+                if (child.parent !== d.path) return;
+                if (r === 'raw' && (child.role === 'wiki' || child.role === 'human')) {
+                  child.role = null;
+                } else if (child.role === r) {
+                  child.role = null;
+                }
+              });
+            }
+            render();
+          }
+          return;
+        }
+
+        if (target.hasAttribute('data-s3-mode')) {
+          state.s3SubView = 'modal';
+          state.s3Mode = target.getAttribute('data-s3-mode');
+          state.s3Changeset = null;
+          state.s3ScannedInSession = true;
+          render();
+          return;
+        }
+        if (target.hasAttribute('data-s3-view')) {
+          state.s3SubView = target.getAttribute('data-s3-view');
+          if (state.s3SubView === 'modal') state.s3ScannedInSession = true;
+          render();
+          return;
+        }
+        if (target.hasAttribute('data-s3-scope')) {
+          state.s3Scope = target.getAttribute('data-s3-scope');
+          render();
+          return;
+        }
+        if (target.hasAttribute('data-stop-prop')) return;
+        if (target.hasAttribute('data-meta-select') && !e.target.closest('input, button, label')) {
+          state.s3SelectedPath = target.getAttribute('data-meta-select');
+          render();
+          return;
+        }
+
+        if (target.hasAttribute('data-s4-w')) { state.s4Width = Number(target.getAttribute('data-s4-w')); render(); return; }
+        if (target.hasAttribute('data-s4-dpi')) { state.s4Dpi = Number(target.getAttribute('data-s4-dpi')); render(); return; }
+        if (target.hasAttribute('data-s4-filter')) { state.s4Filter = target.getAttribute('data-s4-filter'); render(); return; }
+        if (target.hasAttribute('data-s4-mcp')) { state.s4McpMode = target.getAttribute('data-s4-mcp'); state.s4McpTested = false; render(); return; }
+        if (target.hasAttribute('data-s4-snip')) { state.s4SnippetTab = target.getAttribute('data-s4-snip'); render(); return; }
+        if (target.hasAttribute('data-s4-folder')) {
+          const k = target.getAttribute('data-s4-folder');
+          state.s4Expanded[k] = !state.s4Expanded[k];
+          render();
+          return;
+        }
+        if (target.hasAttribute('data-s4-file')) { state.s4ActiveFile = target.getAttribute('data-s4-file'); render(); return; }
+
+        const act = target.getAttribute('data-act');
+        if (!act) return;
+
+        if (act === 's1-open-mapping') {
+          state.scene = '2';
+          state.s2SubView = 'modal';
+          state.s2RepairMode = null;
+          render();
+        } else if (act === 's1-open-repair-corrupt' || act === 's4-open-repair') {
+          state.scene = '2';
+          state.s2SubView = 'modal';
+          applyS2Preset('configured');
+          state.s2RepairMode = 'corrupt';
+          render();
+        } else if (act === 's1-open-repair-missing') {
+          state.scene = '2';
+          state.s2SubView = 'modal';
+          applyS2Preset('configured');
+          state.s2RepairMode = 'missing';
+          render();
+        } else if (act === 's1-dismiss') {
+          state.s1Dismissed = true;
+          toast('已隐藏引导条（本次会话生效，随时可在设置中配置目录角色）');
+          render();
+        } else if (act === 's1-restore') {
+          state.s1Dismissed = false;
+          render();
+        } else if (act === 's1-recheck') {
+          toast('已重新检测 .wikra/config.json（可点「打开配置修复」进入重建流程）');
+        } else if (act === 's1-copy-err') {
+          toast('已复制错误详情：.wikra/config.json 第 8 行多余逗号');
+        } else if (act === 's1-copy-doc') {
+          toast('已复制当前文档正文（配置异常态不阻塞复制）');
+        } else if (act === 's1-capture') {
+          toast('随手记浮窗可正常唤出与保存草稿');
+        } else if (act === 's2-scan') {
+          state.s2ScannedOnce = true;
+          state.s2Dirs.forEach(function (d) {
+            if (effectiveRoleOf(d) !== 'exclude') d.scanned = true;
+          });
+          toast('已完成只读结构扫描（已跳过所有排除目录，未覆盖现有选择）');
+          render();
+        } else if (act === 's2-apply-rec') {
+          // N2: Never overwrite user-excluded dirs, and never write destinations pointing into user-excluded dirs
+          const preExcluded = state.s2Dirs
+            .filter(function (d) { return effectiveRoleOf(d) === 'exclude'; })
+            .map(function (d) { return d.path; });
+
+          function underPreExcluded(path) {
+            return preExcluded.some(function (ex) { return matchesPrefix(path, ex); });
+          }
+
+          state.s2Dirs.forEach(function (d) {
+            if (underPreExcluded(d.path)) return;
+            const parentObj = getParentDir(d);
+            if (!parentObj) {
+              d.role = d.recommended;
+              if (d.role === 'exclude') state.s2Expanded[d.path] = false;
+            }
+          });
+          // Apply child recommendations respecting inheritance (role: null if matches parent)
+          state.s2Dirs.forEach(function (d) {
+            if (!d.parent || underPreExcluded(d.path)) return;
+            const pEff = effectiveRoleOf(getParentDir(d));
+            if (pEff === 'exclude') return;
+            d.role = (d.recommended === pEff) ? null : d.recommended;
+          });
+
+          const recFields = buildDefaultFields('configured');
+          if (!underPreExcluded(recFields.captureDir)) state.s2Fields.captureDir = recFields.captureDir;
+          if (!underPreExcluded(recFields.clipsDir)) state.s2Fields.clipsDir = recFields.clipsDir;
+          if (!underPreExcluded(recFields.newPageDir)) state.s2Fields.newPageDir = recFields.newPageDir;
+          if (!underPreExcluded(recFields.typeDirs.decision)) state.s2Fields.typeDirs.decision = recFields.typeDirs.decision;
+          if (!underPreExcluded(recFields.schemaPath)) state.s2Fields.schemaPath = recFields.schemaPath;
+          if (!underPreExcluded(recFields.indexPath)) state.s2Fields.indexPath = recFields.indexPath;
+          if (!underPreExcluded(recFields.logPath)) state.s2Fields.logPath = recFields.logPath;
+
+          toast('已将推荐角色与落点填入编辑草稿（已跳过你标为排除的目录）');
+          render();
+        } else if (act === 's2-fill-schema') {
+          state.s2Fields.schemaPath = '70-knowledge/SCHEMA.md';
+          toast('已填入检测到的 70-knowledge/SCHEMA.md');
+          render();
+        } else if (act === 's2-clear-field') {
+          const fld = target.getAttribute('data-target');
+          state.s2Fields[fld] = '';
+          toast(fld === 'indexPath' ? '已清空目录总览页（保存后关闭自动维护）' : '已清空整理日志页（保存后关闭日志追加）');
+          render();
+        } else if (act === 's2-clear-type') {
+          const tKey = target.getAttribute('data-type-key');
+          state.s2Fields.typeDirs[tKey] = '';
+          render();
+        } else if (act === 's2-toggle-extra-types') {
+          state.s2ExtraTypesOpen = !state.s2ExtraTypesOpen;
+          render();
+        } else if (act === 's2-fix-d2') {
+          restorePathAsRaw(target.getAttribute('data-path'));
+          toast('已将 ' + target.getAttribute('data-path') + '/ 保留为「原料」角色');
+          render();
+        } else if (act === 's2-fix-d2-all') {
+          const violations = computeEffectiveConfig().d2Violations;
+          violations.forEach(function (v) { restorePathAsRaw(v.path); });
+          toast('已将全部 ' + violations.length + ' 个历史原文目录恢复为「原料」角色');
+          render();
+        } else if (act === 's2-reload-disk') {
+          state.s2RevConflict = false;
+          state.s2RepairMode = null;
+          state.s2ConfigRevision += 1;
+          state.s2Dirs = buildOutterBrainDirs('configured', state.s2ScannedOnce);
+          state.s2Fields = buildDefaultFields('configured');
+          state.s2SavedSnapshot = JSON.stringify({ dirs: state.s2Dirs, fields: state.s2Fields });
+          toast('已从磁盘重新加载最新配置（版本 #' + state.s2ConfigRevision + '）');
+          render();
+        } else if (act === 's2-reset') {
+          const snap = JSON.parse(state.s2SavedSnapshot);
+          state.s2Dirs = snap.dirs;
+          state.s2Fields = snap.fields;
+          toast('已恢复为上次保存的目录配置');
+          render();
+        } else if (act === 's2-save') {
+          state.s2ConfigRevision += 1;
+          state.s2RepairMode = null;
+          state.s2SavedSnapshot = JSON.stringify({ dirs: state.s2Dirs, fields: state.s2Fields });
+          toast('已保存配置至 .wikra/config.json（版本 #' + state.s2ConfigRevision + '），索引与外部共享范围已更新');
+          render();
+        } else if (act === 's3-toggle-skip') {
+          state.s3SkipExpanded = !state.s3SkipExpanded;
+          render();
+        } else if (act === 's3-select-all') {
+          getScopedMetadata().pendingBackfillable.forEach(function (c) {
+            c.suggestions.forEach(function (s) { s.checked = true; });
+          });
+          render();
+        } else if (act === 's3-clear-all') {
+          getScopedMetadata().pendingBackfillable.forEach(function (c) {
+            c.suggestions.forEach(function (s) { s.checked = false; });
+          });
+          render();
+        } else if (act === 's3-apply') {
+          const targets = getScopedMetadata().checkedPending;
+          if (targets.length === 0) return;
+          const appliedPaths = [];
+          targets.forEach(function (c) {
+            c.applied = true;
+            appliedPaths.push(c.path);
+          });
+          state.s3Changeset = { id: 'cs-0912', paths: appliedPaths };
+          toast('已写入 ' + appliedPaths.length + ' 篇元信息并生成常规整理记录 #cs-0912');
+          render();
+        } else if (act === 's3-revert-cs') {
+          if (state.s3Changeset) {
+            state.s3Changeset.paths.forEach(function (p) {
+              const found = state.s3Candidates.find(function (c) { return c.path === p; });
+              if (found) found.applied = false;
+            });
+          }
+          state.s3Changeset = null;
+          toast('已按页撤销整理记录 #cs-0912，所有页头已还原');
+          render();
+        } else if (act === 's3-open-page') {
+          toast('已在主工作台打开《' + target.getAttribute('data-title') + '》供手动补充页面类型');
+        } else if (act === 's4-test-mcp') {
+          state.s4McpTested = true;
+          toast('已完成本地只读 MCP 握手测试');
+          render();
+        } else if (act === 's4-save-allow') {
+          toast('已保存原文目录授权（写入 .wikra/config.json，下一请求即时生效）');
+        } else if (act === 's4-copy-snip') {
+          toast('已复制当前外部 Agent 配置片段');
+        } else if (act === 's4-export-skill') {
+          toast('已更新知识库根目录 SKILL.md 托管区块');
+        } else if (act === 's4-new') {
+          toast('新建知识页将默认落入普通新页落点 70-knowledge/_wikra/');
+        } else if (act === 's4-toggle-empty-wiki') {
+          state.s4EmptyWikiDemo = !state.s4EmptyWikiDemo;
+          if (state.s4EmptyWikiDemo) state.s4Filter = 'wiki';
+          render();
+        } else if (act === 's4-toggle-collapse') {
+          const keys = ['30-decisions', '70-knowledge', '70-knowledge/architecture', '20-projects', '00-inbox'];
+          const anyOpen = keys.some(function (k) { return Boolean(state.s4Expanded[k]); });
+          keys.forEach(function (k) { state.s4Expanded[k] = !anyOpen; });
+          render();
+        }
+      });
+
+      function restorePathAsRaw(targetPath) {
+        const existing = getDirByPath(targetPath);
+        if (existing) {
+          existing.role = 'raw';
+          return;
+        }
+        // Deep unlisted historical raw dir: append directly under its matching parent
+        const segs = targetPath.split('/');
+        const parentPath = segs.length > 1 ? segs[0] : null;
+        const parentObj = parentPath ? getDirByPath(parentPath) : null;
+        const reg = state.s2RegisteredRawDirs.find(function (r) { return r.path === targetPath; });
+        const newEntry = {
+          path: targetPath,
+          parent: parentObj ? parentObj.path : null,
+          fileCount: reg ? reg.count : 0,
+          scanned: true,
+          hasChildren: false,
+          role: 'raw',
+          recommended: 'raw',
+          risks: [],
+          reason: '包含历史已登记原文，已自动追加为原料子目录以防止改写或对外暴露',
+        };
+        if (parentObj) {
+          parentObj.hasChildren = true;
+          state.s2Expanded[parentObj.path] = true;
+          const idx = state.s2Dirs.indexOf(parentObj);
+          state.s2Dirs.splice(idx + 1, 0, newEntry);
+        } else {
+          state.s2Dirs.push(newEntry);
+        }
+      }
+
+      document.getElementById('app-frame').addEventListener('input', function (e) {
+        const fld = e.target.getAttribute('data-s2-field');
+        const tKey = e.target.getAttribute('data-s2-type');
+        if (fld) {
+          state.s2Fields[fld] = e.target.value;
+          const pos = e.target.selectionStart;
+          render();
+          const nextEl = document.querySelector('[data-s2-field="' + fld + '"]');
+          if (nextEl) { nextEl.focus(); nextEl.setSelectionRange(pos, pos); }
+        } else if (tKey) {
+          state.s2Fields.typeDirs[tKey] = e.target.value;
+          const pos = e.target.selectionStart;
+          render();
+          const nextEl = document.querySelector('[data-s2-type="' + tKey + '"]');
+          if (nextEl) { nextEl.focus(); nextEl.setSelectionRange(pos, pos); }
+        }
+      });
+
+      document.getElementById('app-frame').addEventListener('change', function (e) {
+        const el = e.target;
+        if (el.hasAttribute('data-meta-toggle')) {
+          const p = el.getAttribute('data-meta-toggle');
+          const idx = Number(el.getAttribute('data-field-idx'));
+          const item = state.s3Candidates.find(function (c) { return c.path === p; });
+          if (item && item.suggestions[idx]) {
+            item.suggestions[idx].checked = el.checked;
+            state.s3SelectedPath = p;
+            render();
+          }
+          return;
+        }
+        if (el.hasAttribute('data-meta-page-toggle')) {
+          const p = el.getAttribute('data-meta-page-toggle');
+          const item = state.s3Candidates.find(function (c) { return c.path === p; });
+          if (item) {
+            item.suggestions.forEach(function (s) { s.checked = el.checked; });
+            state.s3SelectedPath = p;
+            render();
+          }
+          return;
+        }
+        if (el.hasAttribute('data-s4-raw')) {
+          const p = el.getAttribute('data-s4-raw');
+          const idx = state.s4RawAllow.indexOf(p);
+          if (el.checked && idx === -1) state.s4RawAllow.push(p);
+          else if (!el.checked && idx !== -1) state.s4RawAllow.splice(idx, 1);
+          render();
+        }
+      });
+
+      document.querySelectorAll('.proto-tab').forEach(function (tab) {
+        tab.addEventListener('click', function () {
+          state.scene = tab.getAttribute('data-scene');
+          if (state.scene === '3') state.s3ScannedInSession = true;
+          render();
+        });
+      });
+      document.getElementById('btn-theme').addEventListener('click', function () {
+        state.theme = state.theme === 'slate' ? 'paper' : 'slate';
+        render();
+      });
+      document.getElementById('btn-viewport').addEventListener('click', function () {
+        state.narrow = !state.narrow;
+        render();
+      });
+
+      render();
+    })();
+  </script>
+</body>
+</html>

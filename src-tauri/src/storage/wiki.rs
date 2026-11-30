@@ -126,15 +126,68 @@ fn append_markdown_section(before: &str, content: &str) -> String {
 }
 
 impl Storage {
-    pub(crate) fn create_wiki_target(&mut self, path: &str) -> Result<(), StorageError> {
-        let (key, target) = self
-            .workspace
-            .files
-            .create_markdown_target(path)
-            .map_err(file_error)?;
-        if self.is_in_capture_dir(&key) || self.is_capture_path(&key) {
+    fn wiki_role_allows(&self, path: &str, kind: &str) -> bool {
+        let loaded = self.workspace.vault.read().unwrap();
+        !loaded.status.needs_repair()
+            && !loaded.config.is_meta_path(path)
+            && self
+                .workspace
+                .files
+                .path_allows(path, &loaded.config, |zone| {
+                    zone == Zone::Wiki || kind == "tasks" && zone == Zone::Human
+                })
+    }
+
+    fn suggestion_source_allowed(&self, note_id: Option<&str>) -> bool {
+        note_id.is_none_or(|id| {
+            self.connection
+                .query_row(
+                    "SELECT relative_path FROM notes WHERE id = ?1",
+                    [id],
+                    |row| row.get::<_, String>(0),
+                )
+                .is_ok_and(|path| self.allows_model_source(&path))
+        })
+    }
+
+    fn suggestion_allowed(&self, item: &WikiSuggestionDto) -> bool {
+        self.wiki_role_allows(&item.target_path, "wiki")
+            && self.suggestion_source_allowed(item.note_id.as_deref())
+    }
+
+    fn wiki_target_file(
+        &self,
+        path: &str,
+        kind: &str,
+        create: bool,
+    ) -> Result<(String, std::path::PathBuf), StorageError> {
+        let loaded = self.workspace.vault.read().unwrap();
+        if loaded.config.classify(path) == Zone::Raw || is_capture(&self.connection, path) {
             return Err(invalid(CAPTURE_TARGET_MESSAGE));
         }
+        if loaded.status.needs_repair() || loaded.config.is_meta_path(path) {
+            return Err(invalid("请选择当前知识区内的普通 Markdown"));
+        }
+        let allowed = |zone| zone == Zone::Wiki || kind == "tasks" && zone == Zone::Human;
+        let (key, target) = if create {
+            self.workspace
+                .files
+                .markdown_target_with(path, &loaded.config, allowed, true)
+        } else {
+            self.workspace
+                .files
+                .markdown_file_with(path, &loaded.config, allowed)
+        }
+        .map_err(file_error)?;
+        if loaded.config.is_meta_path(&key) || is_capture(&self.connection, &key) {
+            return Err(invalid("请选择当前知识区内的普通 Markdown"));
+        }
+        wikra::ensure_editable(&self.connection, &key, "wiki")?;
+        Ok((key, target))
+    }
+
+    pub(crate) fn create_wiki_target(&mut self, path: &str) -> Result<(), StorageError> {
+        let (key, target) = self.wiki_target_file(path, "wiki", true)?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -168,8 +221,12 @@ impl Storage {
             .connection
             .prepare("SELECT kind,path FROM wiki_targets ORDER BY kind,path")
             .map_err(db)?;
-        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
             .map_err(db)?
+            .filter(|row| {
+                row.as_ref()
+                    .map_or(true, |(kind, path)| self.wiki_role_allows(path, kind))
+            })
             .collect::<Result<_, _>>()
             .map_err(db)
     }
@@ -207,6 +264,7 @@ impl Storage {
             .collect::<Result<HashMap<_, _>, _>>()
             .map_err(db)?;
         let capture_files = self.capture_paths()?;
+        let config = self.loaded_vault().config;
         let (entries, _) = self
             .workspace
             .files
@@ -219,7 +277,8 @@ impl Storage {
         let mut documents = Vec::new();
         for entry in entries {
             let path = entry.relative_path;
-            if self.is_in_capture_dir(&path)
+            if config.classify(&path) != Zone::Wiki
+                || config.is_meta_path(&path)
                 || capture_files.contains(&path)
                 || tasks_target.as_deref() == Some(path.as_str())
             {
@@ -274,15 +333,7 @@ impl Storage {
         if !matches!(kind, "tasks" | "wiki") {
             return Err(invalid("请选择 Wiki 或任务清单"));
         }
-        let (target, full_path) = self
-            .workspace
-            .files
-            .markdown_file(path)
-            .map_err(file_error)?;
-        if self.is_in_capture_dir(&target) || self.is_capture_path(&target) {
-            return Err(invalid(CAPTURE_TARGET_MESSAGE));
-        }
-        wikra::ensure_editable(&self.connection, &target, "wiki")?;
+        let (target, full_path) = self.wiki_target_file(path, kind, false)?;
         utf8(fs::read(full_path).map_err(file_error)?)?;
         let tx = self
             .connection
@@ -354,6 +405,10 @@ impl Storage {
             .map_err(db)?;
         stmt.query_map([], map_suggestion_row)
             .map_err(db)?
+            .filter(|row| {
+                row.as_ref()
+                    .map_or(true, |item| self.suggestion_allowed(item))
+            })
             .collect::<Result<Vec<_>, _>>()
             .map_err(db)
     }
@@ -373,6 +428,10 @@ impl Storage {
             .map_err(db)?;
         stmt.query_map([note_id], map_suggestion_row)
             .map_err(db)?
+            .filter(|row| {
+                row.as_ref()
+                    .map_or(true, |item| self.suggestion_allowed(item))
+            })
             .collect::<Result<Vec<_>, _>>()
             .map_err(db)
     }
@@ -388,6 +447,10 @@ impl Storage {
         ).map_err(db)?;
         stmt.query_map([target_path], map_suggestion_row)
             .map_err(db)?
+            .filter(|row| {
+                row.as_ref()
+                    .map_or(true, |item| self.suggestion_allowed(item))
+            })
             .collect::<Result<Vec<_>, _>>()
             .map_err(db)
     }
@@ -403,19 +466,13 @@ impl Storage {
         if content.is_empty() {
             return Err(invalid("建议内容不能为空"));
         }
-        let target = self
-            .workspace
-            .files
-            .markdown_key(target_path)
-            .map_err(file_error)?;
+        if !self.suggestion_source_allowed(note_id) {
+            return Err(invalid("建议来源已超出可整理范围"));
+        }
+        let (target, full_path) = self.wiki_target_file(target_path, "wiki", false)?;
         self.check_wiki_target(&target, "wiki")?;
 
-        let before = utf8(
-            self.workspace
-                .files
-                .read_markdown(&target)
-                .map_err(file_error)?,
-        )?;
+        let before = utf8(fs::read(full_path).map_err(file_error)?)?;
         let after = append_markdown_section(&before, content);
         let existing: Option<String> = self
             .connection
@@ -455,6 +512,9 @@ impl Storage {
         id: &str,
     ) -> Result<WikiApplyOutcome, StorageError> {
         let item = load_suggestion(&self.connection, id)?;
+        if !self.suggestion_allowed(&item) {
+            return Err(invalid("建议来源或目标已超出可整理范围"));
+        }
         if item.status == "applied" {
             return Ok((item.id, "applied".into(), String::new()));
         }
@@ -462,11 +522,7 @@ impl Storage {
             return Err(invalid("该建议当前无法采用，请先重新比较或刷新"));
         }
         self.check_wiki_target(&item.target_path, "wiki")?;
-        let full_path = self
-            .workspace
-            .files
-            .markdown_full_path(&item.target_path)
-            .map_err(file_error)?;
+        let (_, full_path) = self.wiki_target_file(&item.target_path, "wiki", false)?;
         let current = fs::read(&full_path).map_err(file_error)?;
         if current != item.before_text.as_bytes() {
             self.connection
@@ -511,16 +567,15 @@ impl Storage {
         id: &str,
     ) -> Result<WikiSuggestionDto, StorageError> {
         let item = load_suggestion(&self.connection, id)?;
+        if !self.suggestion_allowed(&item) {
+            return Err(invalid("建议来源或目标已超出可整理范围"));
+        }
         if !matches!(item.status.as_str(), "pending" | "conflict") {
             return Err(invalid("该建议无需重新比较"));
         }
         self.check_wiki_target(&item.target_path, "wiki")?;
-        let current = utf8(
-            self.workspace
-                .files
-                .read_markdown(&item.target_path)
-                .map_err(file_error)?,
-        )?;
+        let (_, path) = self.wiki_target_file(&item.target_path, "wiki", false)?;
+        let current = utf8(fs::read(path).map_err(file_error)?)?;
         let added = item
             .after_text
             .strip_prefix(&item.before_text)
@@ -562,11 +617,7 @@ impl Storage {
             return Err(invalid("仅支持撤销已采用的 Wiki 变更"));
         }
         self.check_wiki_target(&item.target_path, "wiki")?;
-        let full_path = self
-            .workspace
-            .files
-            .markdown_full_path(&item.target_path)
-            .map_err(file_error)?;
+        let (_, full_path) = self.wiki_target_file(&item.target_path, "wiki", false)?;
         let current = utf8(fs::read(&full_path).map_err(file_error)?)?;
         let restored = if current == item.after_text {
             item.before_text.clone()
@@ -653,6 +704,9 @@ impl Storage {
                     }
                     for item in list {
                         let source_path = item.source_path.unwrap_or_default();
+                        if !source_path.is_empty() && !self.path_is_visible(&source_path) {
+                            continue;
+                        }
                         let source_is_capture =
                             !source_path.is_empty() && self.is_capture_path(&source_path);
                         entries.push(TaskEntryDto {
@@ -711,6 +765,9 @@ impl Storage {
         let mut file_cache: HashMap<String, Option<String>> = HashMap::new();
         for row in rows {
             let (note_id, path, block_id, organize_json) = row.map_err(db)?;
+            if !self.path_is_visible(&path) {
+                continue;
+            }
             let locator = note_locator(&path, block_id.as_deref());
             let org = organize_json
                 .as_deref()
@@ -1156,6 +1213,8 @@ mod tests {
     fn lists_wiki_documents_without_captures_or_task_list() {
         for capture_dir in ["notes", "inbox/daily"] {
             let dir = TestDir::new();
+            fs::create_dir_all(dir.0.join(capture_dir)).unwrap();
+            fs::create_dir(dir.0.join("wiki")).unwrap();
             let mut storage = Storage::open(&dir.0, Path::new(capture_dir), ".flash-test").unwrap();
             fs::write(dir.0.join(capture_dir).join("untracked.md"), "每日原文").unwrap();
             fs::write(dir.0.join("legacy.md"), "历史随手记").unwrap();
@@ -1167,14 +1226,15 @@ mod tests {
                     [&legacy],
                 )
                 .unwrap();
-            fs::write(dir.0.join("notes-index.md"), "# 首页\n\n项目资料").unwrap();
+            fs::write(dir.0.join("wiki/notes-index.md"), "# 首页\n\n项目资料").unwrap();
             fs::OpenOptions::new()
                 .write(true)
-                .open(dir.0.join("notes-index.md"))
+                .open(dir.0.join("wiki/notes-index.md"))
                 .unwrap()
                 .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
                 .unwrap();
-            fs::write(dir.0.join("bad.md"), [0xff, 0xfe]).unwrap();
+            fs::write(dir.0.join("wiki/bad.md"), [0xff, 0xfe]).unwrap();
+            fs::write(dir.0.join("notes-index.md"), "# 人工文档").unwrap();
             fs::write(dir.0.join(".flash-test/hidden.md"), "内部状态").unwrap();
 
             let target = "wiki/architecture.md";
@@ -1205,7 +1265,7 @@ mod tests {
             let docs = storage.list_wiki_documents().unwrap();
             assert_eq!(
                 docs.iter().map(|doc| doc.path.as_str()).collect::<Vec<_>>(),
-                [target, "notes-index.md", "wiki/topics.md"]
+                [target, "wiki/notes-index.md", "wiki/topics.md"]
             );
             let mapped = &docs[0];
             assert!(mapped.mapped);
@@ -1219,7 +1279,7 @@ mod tests {
             );
             assert!(mapped.preview.contains("手工补充"));
             let root = &docs[1];
-            assert!(!root.mapped && root.folder.is_empty());
+            assert!(!root.mapped && root.folder == "wiki");
             assert_eq!(root.updated_at.as_deref(), Some("2023-11-14T22:13:20Z"));
             let detail = storage.get_note_detail(target).unwrap();
             assert_eq!(
@@ -1236,6 +1296,7 @@ mod tests {
     #[test]
     fn creates_opens_and_indexes_nested_wiki_pages() {
         let dir = TestDir::new();
+        fs::create_dir(dir.0.join("wiki")).unwrap();
         let mut storage = Storage::open(&dir.0, Path::new("."), ".flash-test").unwrap();
         let mut search = storage.search_reader().unwrap();
         search.rebuild_search_index().unwrap();
@@ -1288,8 +1349,9 @@ mod tests {
     #[test]
     fn manually_organized_documents_remain_wiki_candidates() {
         let dir = TestDir::new();
+        fs::create_dir(dir.0.join("wiki")).unwrap();
         let mut storage = Storage::open(&dir.0, Path::new("."), ".flash-test").unwrap();
-        let path = "wiki.md";
+        let path = "wiki/wiki.md";
         fs::write(dir.0.join(path), "# 项目 Wiki").unwrap();
         let id = storage.ensure_note_for_source(path).unwrap();
 
@@ -1310,13 +1372,13 @@ mod tests {
     fn capture_subdirectory_cannot_be_used_for_wiki_or_task_targets() {
         let dir = TestDir::new();
         let mut storage = Storage::open(&dir.0, Path::new("."), ".flash-test").unwrap();
-        fs::create_dir(dir.0.join("notes/sub")).unwrap();
+        fs::create_dir_all(dir.0.join("notes/sub")).unwrap();
         let existing = "notes/sub/capture.md";
         fs::write(dir.0.join(existing), "# 随手记").unwrap();
         for kind in ["wiki", "tasks"] {
             let error = storage.map_wiki_target(kind, existing).unwrap_err();
             assert_eq!(
-                (error.code, error.safe_message),
+                (error.code, error.safe_message.as_str()),
                 ("INVALID_INPUT", CAPTURE_TARGET_MESSAGE)
             );
         }
@@ -1332,25 +1394,27 @@ mod tests {
     #[test]
     fn wiki_suggestions_apply_recompare_reject_undo_and_unmap_preserve_files() {
         let dir = TestDir::new();
+        fs::create_dir(dir.0.join("wiki")).unwrap();
         let mut storage = Storage::open(&dir.0, Path::new("."), ".flash-test").unwrap();
-        for path in ["a.md", "b.md"] {
+        let (a_path, b_path) = ("wiki/a.md", "wiki/b.md");
+        for path in [a_path, b_path] {
             storage.create_wiki_target(path).unwrap();
         }
-        fs::write(dir.0.join("a.md"), "\u{feff}人工原稿").unwrap();
-        assert!(storage.create_wiki_target("a.md").is_err());
+        fs::write(dir.0.join(a_path), "\u{feff}人工原稿").unwrap();
+        assert!(storage.create_wiki_target(a_path).is_err());
         assert!(storage.create_wiki_target(".flash-test/hidden.md").is_err());
         assert!(storage.create_wiki_target("../outside.md").is_err());
 
         let a = storage
-            .create_wiki_suggestion(None, "a.md", "采用的意见", "同步决策")
+            .create_wiki_suggestion(None, a_path, "采用的意见", "同步决策")
             .unwrap();
         let b = storage
-            .create_wiki_suggestion(None, "b.md", "尚待讨论", "补充说明")
+            .create_wiki_suggestion(None, b_path, "尚待讨论", "补充说明")
             .unwrap();
         let mut search = storage.search_reader().unwrap();
         search.rebuild_search_index().unwrap();
 
-        fs::write(dir.0.join("b.md"), "其他编辑器的意见").unwrap();
+        fs::write(dir.0.join(b_path), "其他编辑器的意见").unwrap();
         assert_eq!(storage.apply_wiki_suggestion(&a.id).unwrap().1, "applied");
         assert_eq!(
             search
@@ -1358,14 +1422,14 @@ mod tests {
                 .unwrap()
                 .0[0]
                 .0,
-            "a.md"
+            a_path
         );
         assert_eq!(
             storage.apply_wiki_suggestion(&b.id).unwrap_err().code,
             "VERSION_CONFLICT"
         );
         assert_eq!(
-            fs::read_to_string(dir.0.join("b.md")).unwrap(),
+            fs::read_to_string(dir.0.join(b_path)).unwrap(),
             "其他编辑器的意见"
         );
 
@@ -1390,8 +1454,8 @@ mod tests {
         );
 
         // Undo preserves subsequent human edits appended after the applied block.
-        let applied_a = fs::read_to_string(dir.0.join("a.md")).unwrap();
-        fs::write(dir.0.join("a.md"), format!("{applied_a}另一项手工补充\n")).unwrap();
+        let applied_a = fs::read_to_string(dir.0.join(a_path)).unwrap();
+        fs::write(dir.0.join(a_path), format!("{applied_a}另一项手工补充\n")).unwrap();
         let reverted = storage.undo_wiki_suggestion(&a.id).unwrap();
         assert_eq!(reverted.status, "reverted");
         assert!(
@@ -1402,17 +1466,17 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(
-            fs::read_to_string(dir.0.join("a.md")).unwrap(),
+            fs::read_to_string(dir.0.join(a_path)).unwrap(),
             "\u{feff}人工原稿\n另一项手工补充\n"
         );
 
         // Unmapping removes the wiki target without touching the file on disk.
-        storage.unmap_wiki_target("b.md").unwrap();
+        storage.unmap_wiki_target(b_path).unwrap();
         assert_eq!(
             storage.wiki_targets().unwrap(),
-            [("wiki".into(), "a.md".into())]
+            [("wiki".into(), a_path.into())]
         );
-        assert!(dir.0.join("b.md").is_file());
+        assert!(dir.0.join(b_path).is_file());
     }
 
     #[test]
@@ -1562,10 +1626,11 @@ mod tests {
     fn real_vim_write_at_the_checked_file_boundary_preserves_human_edits() {
         let vim = std::env::var_os("FMD_TEST_VIM").expect("FMD_TEST_VIM is required");
         let dir = TestDir::new();
+        fs::create_dir(dir.0.join("wiki")).unwrap();
         let mut storage = Storage::open(&dir.0, Path::new("."), ".flash-test").unwrap();
-        storage.create_wiki_target("editor.md").unwrap();
+        storage.create_wiki_target("wiki/editor.md").unwrap();
         let suggestion = storage
-            .create_wiki_suggestion(None, "editor.md", "应用改动", "测试并发")
+            .create_wiki_suggestion(None, "wiki/editor.md", "应用改动", "测试并发")
             .unwrap();
         let root = dir.0.clone();
         BEFORE_WRITE.with_borrow_mut(|hook| {
@@ -1580,7 +1645,7 @@ mod tests {
                         "-n",
                         "-es",
                         "--noplugin",
-                        "editor.md",
+                        "wiki/editor.md",
                         "-c",
                         "call setline(1, 'human-edit')",
                         "-c",
@@ -1598,7 +1663,7 @@ mod tests {
                 .code,
             "VERSION_CONFLICT"
         );
-        let path = dir.0.join("editor.md");
+        let path = dir.0.join("wiki/editor.md");
         assert_eq!(fs::read_to_string(&path).unwrap().trim_end(), "human-edit");
         let recompared = storage.recompare_wiki_suggestion(&suggestion.id).unwrap();
         storage.apply_wiki_suggestion(&recompared.id).unwrap();

@@ -7,8 +7,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::dto::wikra::*;
-use crate::mcp::{TOOL_NAMES, VERSIONS, settings_allow};
+use crate::mcp::{TOOL_NAMES, VERSIONS};
 use crate::platform::display_local_path;
+use crate::vault_config::SKILL_PATH;
 
 use super::documents::in_directory;
 use super::markdown::{Markdown, line_ending};
@@ -16,7 +17,6 @@ use super::organize::apply::managed_block;
 use super::*;
 
 const STAGE: &str = "wikra_agent";
-const SKILL_PATH: &str = "SKILL.md";
 const SKILL_NAME: &str = "wikra-lookup";
 const SKILL_START: &str = "<!-- wikra-skill:start -->";
 const SKILL_END: &str = "<!-- wikra-skill:end -->";
@@ -29,10 +29,6 @@ const SKILL_BLOCK: &str = "<!-- wikra-skill:start -->
 4. 可用资源为 wikra://vault/schema 和 wikra://vault/index。遇到未核验的短引或待核对冲突时，向用户说明依据。
 <!-- wikra-skill:end -->";
 
-fn db(err: rusqlite::Error) -> StorageError {
-    database_error(STAGE, None, err)
-}
-
 fn mcp_exe() -> io::Result<PathBuf> {
     Ok(std::env::current_exe()?.with_file_name("wikra-mcp.exe"))
 }
@@ -44,6 +40,8 @@ fn powershell_argument(value: &str) -> String {
 impl Storage {
     pub(crate) fn get_agent_integration(&self) -> Result<AgentIntegrationDto, StorageError> {
         let files = &self.workspace.files;
+        let loaded = self.loaded_vault();
+        let config = loaded.config;
         let exe = mcp_exe().map_err(|err| source_error(STAGE, err))?;
         let vault = display_local_path(files.root_path());
         let command = display_local_path(&exe);
@@ -66,14 +64,15 @@ impl Storage {
         let (paths, _) = files
             .markdown_paths()
             .map_err(|err| source_error(STAGE, err))?;
-        let mut dirs: BTreeMap<String, usize> = [self.raw_dir(), self.capture_dir()]
-            .into_iter()
+        let mut dirs: BTreeMap<String, usize> = config
+            .effective_raw_dirs()
+            .filter(|path| files.path_allows(path, &config, |zone| zone == Zone::Raw))
             .map(|dir| (dir.into(), 0))
             .collect();
         for path in paths {
             let mut parent = path.as_str();
             while let Some((dir, _)) = parent.rsplit_once('/') {
-                if !in_directory(dir, self.raw_dir()) && !in_directory(dir, self.capture_dir()) {
+                if config.classify(dir) != Zone::Raw {
                     break;
                 }
                 *dirs.entry(dir.to_owned()).or_default() += 1;
@@ -83,7 +82,7 @@ impl Storage {
         let raw_dirs = dirs
             .into_iter()
             .map(|(path, file_count)| {
-                let is_capture_dir = in_directory(&path, self.capture_dir());
+                let is_capture_dir = in_directory(&path, &config.capture_dir);
                 RawDirOptionDto {
                     path,
                     file_count,
@@ -91,42 +90,48 @@ impl Storage {
                 }
             })
             .collect();
-        let raw_allow = settings_allow(Some(&self.connection))
-            .into_iter()
-            .filter(|folder| {
-                in_directory(folder, self.raw_dir()) || in_directory(folder, self.capture_dir())
-            })
-            .collect();
         Ok(AgentIntegrationDto {
             mcp_exe_path: command,
             mcp_exe_exists: exe.is_file(),
             vault_root: vault,
-            raw_dir: self.raw_dir().to_owned(),
+            raw_dir: self.raw_dir(),
             raw_dirs,
-            raw_allow,
+            raw_allow: config.mcp_raw_allow,
             snippets,
             skill_path: display_local_path(&files.root_path().join(SKILL_PATH)),
             skill_exists: files.markdown_file(SKILL_PATH).is_ok(),
+            config_status: loaded.status,
+            wiki_roots: config.wiki_roots,
+            raw_roots: config.raw_dirs,
+            exclude_dirs: config.exclude_dirs,
+            schema_path: config.schema_path,
+            index_path: config.index_path,
         })
     }
 
     pub(crate) fn set_mcp_raw_allow(
-        &self,
+        &mut self,
         folders: &[String],
     ) -> Result<Vec<String>, StorageError> {
-        let allowed = |folder: &str| {
-            in_directory(folder, self.raw_dir()) || in_directory(folder, self.capture_dir())
-        };
+        let loaded = self.read_vault_config();
+        if loaded.status.needs_repair() {
+            return Err(invalid(STAGE, "请先修复目录角色配置"));
+        }
+        let mut config = loaded.config;
+        let allowed = |folder: &str| config.classify(folder) == Zone::Raw;
         let mut selected = Vec::new();
         for folder in folders {
-            let requested = normalize_workspace_subdir(Path::new(folder))
-                .map_err(|_| invalid(STAGE, "请选择原文或随手记目录"))?;
+            let requested =
+                normalize_path(folder).map_err(|_| invalid(STAGE, "请选择原文或随手记目录"))?;
+            if !allowed(&requested) {
+                return Err(invalid(STAGE, "只可授权原文或随手记目录及其子目录"));
+            }
             let canonical = self
                 .workspace
                 .files
                 .directory_key(Path::new(&requested))
                 .map_err(|_| invalid(STAGE, "目录不存在，或不在工作区内"))?;
-            if !allowed(&requested) || !allowed(&canonical) {
+            if !allowed(&canonical) {
                 return Err(invalid(STAGE, "只可授权原文或随手记目录及其子目录"));
             }
             if !selected
@@ -136,12 +141,8 @@ impl Storage {
                 selected.push(canonical);
             }
         }
-        self.connection
-            .execute(
-                UPSERT_WORKSPACE_SETTING,
-                params!["mcp_raw_allow", json!(selected).to_string()],
-            )
-            .map_err(db)?;
+        config.mcp_raw_allow = selected.clone();
+        self.persist_vault_config(&loaded.revision, config)?;
         Ok(selected)
     }
 

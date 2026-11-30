@@ -1,13 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 
 use super::edit_ops::{Action, PreparedOp, render, source_units};
 use super::*;
-use crate::storage::wikra::documents::{Catalog, LinkResolution, file_stem, meta_path, type_label};
+use crate::storage::wikra::documents::{Catalog, LinkResolution, file_stem, type_label};
 use crate::storage::wikra::markdown::{insert_block, line_ending};
-
-const INDEX: &str = "wiki/index.md";
-const LOG: &str = "wiki/log.md";
+use crate::vault_config::same_path;
 
 const CHANGESET_FIELDS: &str =
     "SELECT id, created_at, trigger, model_alias, status, summary, note, parent_id, dropped_claims
@@ -209,21 +206,20 @@ fn save_ops(
     conn: &Connection,
     id: &str,
     ops: &[PreparedOp],
-    catalog: &Catalog,
+    catalog: Option<&Catalog>,
 ) -> Result<(), StorageError> {
     let mut conflicts = HashMap::new();
     for (index, op) in ops.iter().enumerate() {
         let conflict_id = if op.conflict && op.outcome == "pending_review" {
             if !conflicts.contains_key(&op.path) {
                 let current = catalog
-                    .paths
-                    .get(&op.path.to_lowercase())
-                    .map(|&i| {
-                        tidy(
-                            &catalog.docs[i].body[catalog.docs[i].parsed.content_start..],
-                            240,
-                        )
+                    .and_then(|catalog| {
+                        catalog
+                            .paths
+                            .get(&op.path.to_lowercase())
+                            .map(|&i| &catalog.docs[i])
                     })
+                    .map(|doc| tidy(&doc.body[doc.parsed.content_start..], 240))
                     .filter(|excerpt| !excerpt.is_empty())
                     .unwrap_or_else(|| "尚无可比对的页面内容".to_owned());
                 let incoming = match &op.action {
@@ -279,21 +275,24 @@ fn save_page(
 }
 
 fn in_write_scope(workspace: &WorkspaceStorage, path: &str) -> bool {
-    in_directory(path, "wiki")
-        && !in_directory(path, &workspace.raw_dir)
-        && !in_directory(path, &workspace.capture_dir)
+    let loaded = workspace.vault.read().unwrap();
+    !loaded.status.needs_repair()
+        && workspace
+            .files
+            .path_allows(path, &loaded.config, |zone| zone == Zone::Wiki)
 }
 
 fn can_edit(conn: &Connection, workspace: &WorkspaceStorage, path: &str) -> bool {
     in_write_scope(workspace, path)
-        && !meta_path(path)
+        && !workspace.vault.read().unwrap().config.is_meta_path(path)
         && !is_capture(conn, path)
         && ensure_editable(conn, path, STAGE).is_ok()
 }
 
 fn read_page(files: &WorkspaceFiles, path: &str) -> Result<Option<String>, StorageError> {
-    match files.markdown_file(path) {
-        Ok((key, file)) if key.eq_ignore_ascii_case(path) => fs::read_to_string(file)
+    let loaded = files.vault.read().unwrap();
+    match files.markdown_file_with(path, &loaded.config, |zone| zone == Zone::Wiki) {
+        Ok((key, file)) if same_path(&key, path) => fs::read_to_string(file)
             .map(Some)
             .map_err(|err| source_error(STAGE, err)),
         Ok(_) => Err(conflict(STAGE, "目标页位置已变更")),
@@ -542,11 +541,14 @@ fn prepare_writes(
         let Some(&first) = indexes.first() else {
             continue;
         };
-        let edit = MarkdownEdit::load(
+        let loaded = workspace.loaded_vault();
+        let edit = MarkdownEdit::load_in(
             &workspace.files,
             &path,
             ops[first].base_hash.is_none(),
             STAGE,
+            &loaded.config,
+            |zone| zone == Zone::Wiki,
         )?;
         if !edit.key.eq_ignore_ascii_case(&path)
             || !can_edit(conn, workspace, &edit.key)
@@ -654,6 +656,14 @@ impl Storage {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
         let files = &self.workspace.files;
+        let loaded = self.workspace.loaded_vault();
+        let disk = LoadedVaultConfig::load(files, Some(&tx), &loaded.config.capture_dir);
+        if disk.status.needs_repair()
+            || disk.config != loaded.config
+            || loaded.config != output.context.catalog.config
+        {
+            return Err(conflict(STAGE, "整理期间目录角色已变更，请重新整理"));
+        }
         match compilation {
             Compilation::Inbox(item) => item.verify(&tx, files, output.context.source_count)?,
             Compilation::Buffer(batch) => batch.verify(&tx, files, output.context.source_count)?,
@@ -702,7 +712,7 @@ impl Storage {
             positions: &positions,
         };
         save_header(&tx, &header, &ops)?;
-        save_ops(&tx, &id, &ops, catalog)?;
+        save_ops(&tx, &id, &ops, Some(catalog))?;
         let batch = prepare_writes(&tx, &self.workspace, &live, &header, &ops, false)?;
         match compilation {
             Compilation::Inbox(item) if !positions.is_empty() => {
@@ -727,6 +737,9 @@ impl Storage {
         let catalog = Catalog::load(self)?;
         let mut pages = Vec::new();
         for path in &changeset.page_paths {
+            if !self.path_is_visible(path) {
+                continue;
+            }
             let saved = saved.iter().find(|saved| &saved.page.path == path);
             let current = read_page(&self.workspace.files, path);
             let readable = current.is_ok();
@@ -852,6 +865,9 @@ impl Storage {
                 MarkdownBatch::default()
             }
             ReviewDecision::Apply => {
+                if !can_edit(&tx, &self.workspace, path) {
+                    return Err(conflict(STAGE, "目标页已超出可整理范围"));
+                }
                 let first = &pending[0];
                 let current = read_page(&self.workspace.files, path)
                     .map_err(|_| conflict(STAGE, "页面无法读取，请检查磁盘版本"))?;
@@ -888,6 +904,9 @@ impl Storage {
                             _ => (),
                         }
                         for claim in action.claims() {
+                            if !self.workspace.allows_model_source(&claim.locator) {
+                                return Err(conflict(STAGE, "待审改动的原文已超出整理范围"));
+                            }
                             if !sources.contains_key(&claim.locator) {
                                 let source =
                                     read_source_bytes(&self.workspace.files, &claim.locator)
@@ -928,7 +947,7 @@ impl Storage {
                     positions: &[],
                 };
                 save_header(&tx, &header, &ops)?;
-                save_ops(&tx, &child, &ops, &catalog)?;
+                save_ops(&tx, &child, &ops, Some(&catalog))?;
                 let batch = prepare_writes(&tx, &self.workspace, &catalog, &header, &ops, true)?;
                 tx.execute(
                     "UPDATE wikra_changeset_ops SET outcome = 'applied', child_changeset_id = ?3
@@ -1070,10 +1089,45 @@ impl Storage {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
         save_header(&tx, &header, &ops)?;
-        save_ops(&tx, &id, &ops, catalog)?;
+        save_ops(&tx, &id, &ops, Some(catalog))?;
         prepare_writes(&tx, &self.workspace, catalog, &header, &ops, false)?.commit(tx, STAGE)?;
         self.bookkeep(&time, "lint", header.summary);
         load_changeset(&self.connection, &id)
+    }
+
+    pub(in crate::storage::wikra) fn commit_metadata_batch(
+        tx: Transaction<'_>,
+        edits: Vec<(MarkdownEdit, PreparedOp, String)>,
+    ) -> Result<String, StorageError> {
+        let (id, time) = database_identity(&tx, STAGE)?;
+        let header = Header {
+            id: &id,
+            time: &time,
+            trigger: "原位元信息补齐",
+            model: "",
+            summary: "原位补齐知识页元信息",
+            dropped_claims: 0,
+            parent: None,
+            inbox: None,
+            positions: &[],
+        };
+        let ops: Vec<_> = edits.iter().map(|(_, op, _)| op.clone()).collect();
+        save_header(&tx, &header, &ops)?;
+        save_ops(&tx, &id, &ops, None)?;
+        let mut batch = MarkdownBatch::default();
+        for (edit, op, after) in edits {
+            save_page(&tx, &id, &edit, &op.title, &after)?;
+            batch.push(edit, Some(after));
+        }
+        batch.commit(tx, STAGE)?;
+        Ok(id)
+    }
+
+    pub(in crate::storage::wikra) fn changeset(
+        &self,
+        id: &str,
+    ) -> Result<ChangesetItemDto, StorageError> {
+        load_changeset(&self.connection, id)
     }
 }
 
@@ -1252,20 +1306,30 @@ impl Storage {
         &self,
         catalog: &Catalog,
     ) -> Result<bool, StorageError> {
-        if !in_write_scope(&self.workspace, INDEX)
-            || is_capture(&self.connection, INDEX)
-            || ensure_editable(&self.connection, INDEX, STAGE).is_err()
+        let Some(index) = catalog.config.index_path.as_deref() else {
+            return Ok(false);
+        };
+        if !in_write_scope(&self.workspace, index)
+            || is_capture(&self.connection, index)
+            || ensure_editable(&self.connection, index, STAGE).is_err()
         {
             return Ok(false);
         }
-        let before = read_page(&self.workspace.files, INDEX)?;
+        let before = read_page(&self.workspace.files, index)?;
         let Some(after) =
             index_after(catalog, before.as_deref()).filter(|after| before.as_ref() != Some(after))
         else {
             return Ok(false);
         };
-        let edit = MarkdownEdit::load(&self.workspace.files, INDEX, true, STAGE)?;
-        if edit.key != INDEX || edit.before != before {
+        let edit = MarkdownEdit::load_in(
+            &self.workspace.files,
+            index,
+            true,
+            STAGE,
+            &catalog.config,
+            |zone| zone == Zone::Wiki,
+        )?;
+        if !same_path(&edit.key, index) || edit.before != before {
             return Err(conflict(STAGE, "知识库目录已在外部被修改"));
         }
         write_edit(&edit.path, before.as_deref(), Some(&after))
@@ -1280,40 +1344,53 @@ impl Storage {
         {
             eprintln!("Wikra 目录更新失败");
         }
-        if !in_write_scope(&self.workspace, LOG)
-            || is_capture(&self.connection, LOG)
-            || ensure_editable(&self.connection, LOG, STAGE).is_err()
+        let loaded = self.loaded_vault();
+        let Some(log) = loaded.config.log_path.as_deref() else {
+            return;
+        };
+        if !in_write_scope(&self.workspace, log)
+            || is_capture(&self.connection, log)
+            || ensure_editable(&self.connection, log, STAGE).is_err()
         {
             return;
         }
         let append = || -> io::Result<()> {
-            let (key, path) = self.workspace.files.create_markdown_target(LOG)?;
-            if key != LOG {
+            let (key, path) = self.workspace.files.markdown_target_with(
+                log,
+                &loaded.config,
+                |zone| zone == Zone::Wiki,
+                true,
+            )?;
+            if !same_path(&key, log) {
                 return Err(io::Error::other("log path changed"));
             }
             let before = match fs::read_to_string(&path) {
-                Ok(text) => text,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+                Ok(text) => Some(text),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
                 Err(err) => return Err(err),
             };
-            if Markdown::parse(&before).blocked() {
+            let text = before.as_deref().unwrap_or("");
+            let parsed = Markdown::parse(text);
+            if parsed.blocked() || parsed.managed_false() {
                 return Err(io::Error::other("log structure is unclosed"));
             }
-            let lb = line_ending(&before);
-            let prefix = if before.is_empty() {
+            let lb = line_ending(text);
+            let prefix = if text.is_empty() {
                 format!("# 整理日志{lb}{lb}")
-            } else if !before.ends_with('\n') {
+            } else if !text.ends_with('\n') {
                 lb.to_owned()
             } else {
                 String::new()
             };
-            let text = format!("{prefix}- {time} [{action}] {}{lb}", tidy(summary, 320));
-            fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(path)?
-                .write_all(text.as_bytes())?;
-            Ok(())
+            let after = format!(
+                "{text}{prefix}- {time} [{action}] {}{lb}",
+                tidy(summary, 320)
+            );
+            replace_markdown(
+                &path,
+                before.as_deref().map(str::as_bytes),
+                after.as_bytes(),
+            )
         };
         if append().is_err() {
             eprintln!("Wikra 整理日志追加失败");

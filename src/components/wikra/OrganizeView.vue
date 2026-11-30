@@ -16,12 +16,14 @@ import {
   type OrganizeOverview,
   type SemanticLintPreview,
   type SemanticLintScope,
+  type VaultConfigStatus,
 } from '../../m2'
 import {
   changesetStatusLabel,
   changesetStatusTone,
   formatCountdown,
   lintRuleLabel,
+  normalizeVaultRelPath,
   opKindLabel,
   pendingReasonLabel,
   shortChangesetId,
@@ -40,6 +42,9 @@ const props = defineProps<{
   filterPagePath: string | null
   activeWikiPath: string
   wikiPages: LibraryDocSummary[]
+  wikiRoots?: string[]
+  configStatus?: VaultConfigStatus
+  metadataPendingCount?: number | null
   rollbackFeedbackByCs: Record<string, string>
   revertBlockedByCs: Record<string, { message: string; childIds: string[] }>
 }>()
@@ -57,6 +62,7 @@ const emit = defineEmits<{
   lintUpdated: [report: LintReport]
   reviewDecided: [payload: { decision: 'apply' | 'discard'; changeset: ChangesetItem; pageTitle: string }]
   escalatedConflict: [conflict: ConflictItem]
+  openMetadataBackfill: []
   toast: [message: string]
 }>()
 
@@ -171,21 +177,48 @@ const semanticRunning = ref(false)
 const semanticError = ref<UiError | null>(null)
 const escalatingId = ref('')
 
+const isConfigAbnormal = computed(
+  () => props.configStatus === 'corrupt' || props.configStatus === 'migrated_missing',
+)
+
+const effectiveWikiRoots = computed(() =>
+  (props.wikiRoots || []).map(normalizeVaultRelPath).filter(Boolean),
+)
+
+const canRunMetadataBackfill = computed(
+  () => !isConfigAbnormal.value && effectiveWikiRoots.value.length > 0,
+)
+
+const metadataBtnLabel = computed(() => {
+  const n = props.metadataPendingCount
+  return typeof n === 'number' && n > 0 ? `元信息体检 (${n})` : '元信息体检'
+})
+
 const wikiFolders = computed(() => {
   const set = new Set<string>()
+  for (const root of effectiveWikiRoots.value) {
+    set.add(root)
+  }
   for (const p of props.wikiPages) {
-    const folder = (p.folder || '').replace(/^\/+|\/+$/g, '')
+    if (p.zone === 'human') continue
+    const folder = normalizeVaultRelPath(p.folder || '')
     if (folder) set.add(folder)
   }
-  const sorted = Array.from(set).sort((a, b) => a.localeCompare(b))
-  return sorted.length ? sorted : ['wiki']
+  return Array.from(set).sort((a, b) => a.localeCompare(b))
 })
 
 watch(
   wikiFolders,
   (folders) => {
+    if (folders.length === 0) {
+      selectedFolder.value = ''
+      if (semanticScopeKind.value === 'folder') {
+        semanticScopeKind.value = 'recent'
+      }
+      return
+    }
     if (!selectedFolder.value || !folders.includes(selectedFolder.value)) {
-      selectedFolder.value = folders[0] || 'wiki'
+      selectedFolder.value = folders[0]
     }
   },
   { immediate: true },
@@ -369,22 +402,33 @@ async function undismissLint(finding: LintFinding) {
   }
 }
 
-function buildSemanticScope(): SemanticLintScope {
+function buildSemanticScope(): SemanticLintScope | null {
   if (semanticScopeKind.value === 'page' && props.activeWikiPath) {
     return { kind: 'page', path: props.activeWikiPath }
   }
   if (semanticScopeKind.value === 'folder') {
-    return { kind: 'folder', path: selectedFolder.value || 'wiki' }
+    if (!selectedFolder.value) return null
+    return { kind: 'folder', path: selectedFolder.value }
   }
   return { kind: 'recent', days: 7 }
 }
 
 async function loadSemanticPreview() {
   if (!props.session) return
+  if (!canRunMetadataBackfill.value) {
+    semanticPreview.value = null
+    semanticError.value = null
+    return
+  }
+  const scope = buildSemanticScope()
+  if (!scope) {
+    semanticPreview.value = null
+    return
+  }
   semanticPreviewLoading.value = true
   semanticError.value = null
   try {
-    semanticPreview.value = await api.previewSemanticLint(props.session, buildSemanticScope())
+    semanticPreview.value = await api.previewSemanticLint(props.session, scope)
   } catch (err) {
     semanticPreview.value = null
     semanticError.value = parseAppError(err)
@@ -397,10 +441,12 @@ async function startSemanticLint() {
   if (!props.session || semanticRunning.value || !semanticPreview.value || semanticPreview.value.pairCount === 0) {
     return
   }
+  const scope = buildSemanticScope()
+  if (!scope) return
   semanticRunning.value = true
   semanticError.value = null
   try {
-    const findings = await api.runSemanticLint(props.session, buildSemanticScope())
+    const findings = await api.runSemanticLint(props.session, scope)
     sessionSemanticFindings.value = findings
     semanticRanOnce.value = true
     emit('refreshLint')
@@ -434,7 +480,7 @@ async function escalateToConflict(finding: LintFinding) {
 }
 
 watch(
-  () => [props.session, semanticScopeKind.value, selectedFolder.value, props.activeWikiPath] as const,
+  () => [props.session, semanticScopeKind.value, selectedFolder.value, props.activeWikiPath, canRunMetadataBackfill.value] as const,
   ([session]) => {
     if (session) void loadSemanticPreview()
   },
@@ -633,6 +679,13 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
               <div class="row-flex">
                 <button
                   type="button"
+                  class="btn sm"
+                  :disabled="!canRunMetadataBackfill"
+                  :title="canRunMetadataBackfill ? '检查知识目录页头缺失的页面类型与创建日期' : '请先配置知识目录后再执行元信息体检'"
+                  @click="emit('openMetadataBackfill')"
+                >{{ metadataBtnLabel }}</button>
+                <button
+                  type="button"
                   class="btn quiet sm"
                   :disabled="lintLoading || batchFixing"
                   @click="emit('refreshLint')"
@@ -809,13 +862,15 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
                   >近 7 天变动</button>
                   <button
                     type="button"
+                    :disabled="wikiFolders.length === 0"
+                    :title="wikiFolders.length > 0 ? '按指定知识目录扫描' : '请先配置知识目录'"
                     :class="{ active: semanticScopeKind === 'folder' }"
-                    @click="semanticScopeKind = 'folder'"
+                    @click="wikiFolders.length > 0 && (semanticScopeKind = 'folder')"
                   >指定文件夹</button>
                 </div>
 
                 <select
-                  v-if="semanticScopeKind === 'folder'"
+                  v-if="semanticScopeKind === 'folder' && wikiFolders.length > 0"
                   v-model="selectedFolder"
                   class="compact-select"
                   aria-label="选择知识库文件夹"

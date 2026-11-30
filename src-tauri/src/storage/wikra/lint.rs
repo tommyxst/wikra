@@ -14,7 +14,6 @@ use super::organize::edit_ops::{Action, PreparedOp};
 use super::*;
 
 const STAGE: &str = "wikra_lint";
-const INDEX: &str = "wiki/index.md";
 const MAX_PAGES: usize = 12;
 const MAX_PAIRS: usize = 6;
 const MAX_FINDINGS: usize = 5;
@@ -94,10 +93,10 @@ fn structure(storage: &Storage, catalog: &Catalog) -> Result<Vec<Finding>, Stora
         .docs
         .iter()
         .enumerate()
-        .filter(|(_, page)| !page.meta())
+        .filter(|(_, page)| page.knowledge_page() || page.raw())
     {
         for (other, _, _, _) in catalog.relations(page) {
-            if id != other && !catalog.docs[other].meta() {
+            if id != other && (catalog.docs[other].knowledge_page() || catalog.docs[other].raw()) {
                 linked.extend([id, other]);
             }
         }
@@ -294,12 +293,15 @@ fn structure(storage: &Storage, catalog: &Catalog) -> Result<Vec<Finding>, Stora
         issue.dto.related_paths = paths;
         findings.push(issue);
     }
-    let original = catalog
-        .paths
-        .get(INDEX)
-        .map(|&id| catalog.docs[id].body.as_str());
-    if !in_directory(INDEX, storage.raw_dir())
-        && !in_directory(INDEX, storage.capture_dir())
+    if let Some(index) = catalog.config.index_path.as_deref()
+        && storage
+            .workspace
+            .files
+            .path_allows(index, &catalog.config, |zone| zone == Zone::Wiki)
+        && let original = catalog
+            .paths
+            .get(&index.to_lowercase())
+            .map(|&id| catalog.docs[id].body.as_str())
         && index_after(catalog, original).is_some_and(|after| original != Some(after.as_str()))
         && (original.is_some() || catalog.docs.iter().any(Document::knowledge_page))
     {
@@ -307,13 +309,13 @@ fn structure(storage: &Storage, catalog: &Catalog) -> Result<Vec<Finding>, Stora
             dto: LintFindingDto {
                 id: fingerprint(
                     "index_drift",
-                    INDEX,
+                    index,
                     &super::organize::apply::index_block(catalog, false, |_| true),
                 ),
                 layer: "L1".into(),
                 rule: "index_drift".into(),
                 severity: "info".into(),
-                page_path: INDEX.into(),
+                page_path: index.into(),
                 page_title: "知识库索引".into(),
                 line: None,
                 related_paths: Vec::new(),
@@ -478,8 +480,10 @@ impl Storage {
             if changeset.is_some() {
                 let current = Catalog::load(self)?;
                 let before = current
-                    .paths
-                    .get(INDEX)
+                    .config
+                    .index_path
+                    .as_ref()
+                    .and_then(|index| current.paths.get(&index.to_lowercase()))
                     .map(|&id| current.docs[id].body.as_str());
                 if index_after(&current, before).is_some_and(|after| before == Some(after.as_str()))
                 {
@@ -552,7 +556,7 @@ fn raw_paragraphs(catalog: &Catalog, doc: &Document) -> HashSet<(usize, usize)> 
         .iter()
         .filter_map(|note| {
             let raw = catalog.resolve(&doc.path, note.target.as_deref()?)?;
-            if !catalog.docs[raw].raw {
+            if !catalog.docs[raw].raw() {
                 return None;
             }
             let paragraphs = paragraph_slices(&catalog.docs[raw].body);
@@ -602,7 +606,8 @@ impl Storage {
                 let key = self
                     .workspace
                     .files
-                    .markdown_key(path)
+                    .markdown_file_with(path, &catalog.config, |zone| zone == Zone::Wiki)
+                    .map(|(key, _)| key)
                     .map_err(|err| source_error(STAGE, err))?;
                 let &root = catalog
                     .paths
@@ -645,8 +650,8 @@ impl Storage {
                     .collect()
             }
             SemanticLintScope::Folder { path } => {
-                let folder = normalize_workspace_subdir(Path::new(path))
-                    .map_err(|_| invalid(STAGE, "目录不在工作区内"))?;
+                let folder =
+                    normalize_path(path).map_err(|_| invalid(STAGE, "目录不在工作区内"))?;
                 catalog
                     .docs
                     .iter()
@@ -851,6 +856,23 @@ struct SemanticFinding {
 }
 
 impl SemanticPlan {
+    pub(crate) fn verify_scope(&self, storage: &Storage) -> Result<(), AppError> {
+        let loaded = storage.loaded_vault();
+        let config = &loaded.config;
+        if !storage.vault_policy_current()
+            || self.pages.iter().any(|page| {
+                config.is_meta_path(&page.path)
+                    || !storage
+                        .workspace
+                        .files
+                        .path_allows(&page.path, config, |zone| zone == Zone::Wiki)
+            })
+        {
+            return Err(conflict(STAGE, "体检范围已变更，请重新选择知识页").into());
+        }
+        Ok(())
+    }
+
     fn uncached_pairs(&self) -> impl Iterator<Item = (usize, (usize, usize))> + '_ {
         self.pairs
             .iter()

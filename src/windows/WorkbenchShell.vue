@@ -11,10 +11,12 @@ import InboxReaderView from '../components/wikra/InboxReaderView.vue'
 import InboxSidebar from '../components/wikra/InboxSidebar.vue'
 import KnowledgeGraphView from '../components/wikra/KnowledgeGraphView.vue'
 import LibrarySidebar from '../components/wikra/LibrarySidebar.vue'
+import MetadataBackfillModal from '../components/wikra/MetadataBackfillModal.vue'
 import OrganizeView from '../components/wikra/OrganizeView.vue'
 import RawDocumentView from '../components/wikra/RawDocumentView.vue'
 import RightCompanionPane from '../components/wikra/RightCompanionPane.vue'
 import SettingsModal from '../components/wikra/SettingsModal.vue'
+import VaultMappingModal from '../components/wikra/VaultMappingModal.vue'
 import VaultOnboardingModal from '../components/wikra/VaultOnboardingModal.vue'
 import WikiDocumentView from '../components/wikra/WikiDocumentView.vue'
 import type {
@@ -35,16 +37,24 @@ import type {
   LibraryTree,
   LintReport,
   MemoryConfig,
+  MetadataBackfillApplyResult,
   ModelConfig,
   OpenedWorkspace,
   OrganizeOverview,
   ThemeName,
+  VaultConfigState,
+  VaultConfigStatus,
   WikilinkCandidate,
+  WikilinkMatch,
 } from '../m2'
 import {
   applyBodyPreferences,
   formatCountdown,
   isUserTypingInEditor,
+  localIsoDate,
+  resolveDefaultNewPageDir,
+  resolveVaultZone,
+  shortDate,
   slugifyMarkdownPath,
 } from '../utils/wikra'
 
@@ -80,10 +90,32 @@ const settings = ref<AppSettings>({
   bufferSeconds: 60,
 })
 
-const workspace = ref<{ session: string; root: string; captureDir: string; rawDir: string }>()
+const workspace = ref<{
+  session: string
+  root: string
+  captureDir: string
+  rawDir: string
+  configStatus: VaultConfigStatus
+  configPath: string
+  configError: string | null
+  wikiRoots: string[]
+  rawDirs: string[]
+  newPageDir: string | null
+}>()
 const opening = ref(true)
 const isMaximized = ref(false)
 const viewportWidth = ref(window.innerWidth)
+
+const vaultConfigState = ref<VaultConfigState | null>(null)
+const vaultStripDismissed = ref(false)
+const recheckingVaultConfig = ref(false)
+const metadataPendingCount = ref<number | null>(null)
+const dirtyEditorState = ref<{ path: string; dirty: boolean; draft: string }>({
+  path: '',
+  dirty: false,
+  draft: '',
+})
+const wikilinkDisambig = ref<{ target: string; matches: WikilinkMatch[] } | null>(null)
 
 const modelConfig = ref<ModelConfig | null>(null)
 const memoryConfig = ref<MemoryConfig | null>(null)
@@ -124,11 +156,20 @@ const pendingAskPrompt = ref<string | null>(null)
 const settingsOpen = ref(false)
 const onboardingOpen = ref(false)
 const bufferModalOpen = ref(false)
+const vaultMappingOpen = ref(false)
+const metadataBackfillOpen = ref(false)
 
 // ============================================================================
 // Domain Data State
 // ============================================================================
-const libraryTree = ref<LibraryTree>({ rawDir: 'raw', wikiPages: [], rawFiles: [] })
+const libraryTree = ref<LibraryTree>({
+  rawDir: 'raw',
+  wikiRoots: [],
+  rawDirs: [],
+  humanDirs: [],
+  wikiPages: [],
+  rawFiles: [],
+})
 const libraryLoading = ref(false)
 const libraryError = ref<UiError | null>(null)
 const creatingPage = ref(false)
@@ -203,6 +244,57 @@ const vaultName = computed(() => {
 })
 
 const effectiveRawDir = computed(() => libraryTree.value.rawDir || workspace.value?.rawDir || 'raw')
+
+const effectiveConfigStatus = computed<VaultConfigStatus>(
+  () => vaultConfigState.value?.configStatus ?? workspace.value?.configStatus ?? 'standard_default',
+)
+
+const effectiveConfigPath = computed(
+  () => vaultConfigState.value?.configPath || workspace.value?.configPath || '.wikra/config.json',
+)
+
+const effectiveConfigError = computed(
+  () => vaultConfigState.value?.diagnostics?.[0] || workspace.value?.configError || '',
+)
+
+const effectiveWikiRoots = computed(() => {
+  if (vaultConfigState.value) return vaultConfigState.value.config.wikiRoots || []
+  if (workspace.value?.wikiRoots) return workspace.value.wikiRoots
+  return libraryTree.value.wikiRoots || []
+})
+
+const effectiveRawDirs = computed(() => {
+  if (vaultConfigState.value?.config.rawDirs?.length) return vaultConfigState.value.config.rawDirs
+  if (workspace.value?.rawDirs?.length) return workspace.value.rawDirs
+  if (libraryTree.value.rawDirs?.length) return libraryTree.value.rawDirs
+  return effectiveRawDir.value ? [effectiveRawDir.value] : []
+})
+
+const defaultNewPageDir = computed(() =>
+  resolveDefaultNewPageDir({
+    newPageDir: vaultConfigState.value?.config.newPageDir ?? workspace.value?.newPageDir ?? null,
+    conceptDir: vaultConfigState.value?.config.typeDirs?.concept ?? null,
+    wikiRoots: effectiveWikiRoots.value,
+    configStatus: effectiveConfigStatus.value,
+  }),
+)
+
+const vaultStripKind = computed<'sidecar' | 'corrupt' | 'migrated_missing' | null>(() => {
+  if (!workspace.value) return null
+  const st = effectiveConfigStatus.value
+  if (st === 'corrupt') return 'corrupt'
+  if (st === 'migrated_missing') return 'migrated_missing'
+  if (st === 'sidecar' && !vaultStripDismissed.value) return 'sidecar'
+  return null
+})
+
+const isConfigAbnormal = computed(
+  () => effectiveConfigStatus.value === 'corrupt' || effectiveConfigStatus.value === 'migrated_missing',
+)
+
+const wikiZonePageCount = computed(() =>
+  libraryTree.value.wikiPages.filter((p) => p.zone === 'wiki').length,
+)
 
 const activeHotkeyLabel = computed(() => {
   const h = hotkey.value
@@ -393,36 +485,217 @@ function handleSettingsSaved(saved: AppSettings) {
   applyBodyPreferences(settings.value.theme, settings.value.docWidth)
 }
 
-async function handleWorkspaceDirsUpdated(updated: OpenedWorkspace) {
+function syncWorkspaceFromVaultConfig(state: VaultConfigState) {
+  vaultConfigState.value = state
   if (!workspace.value) return
-  const nextRawDir = updated.rawDir || 'raw'
+  const nextRawDir = state.config.rawDirs?.[0] || workspace.value.rawDir || 'raw'
   workspace.value = {
     ...workspace.value,
-    session: updated.session || workspace.value.session,
-    root: updated.root || workspace.value.root,
+    configStatus: state.configStatus,
+    configPath: state.configPath || '.wikra/config.json',
+    configError: state.diagnostics?.[0] ?? null,
+    wikiRoots: [...(state.config.wikiRoots || [])],
+    rawDirs: [...(state.config.rawDirs || [])],
+    newPageDir: state.config.newPageDir ?? null,
+    captureDir: state.config.captureDir || workspace.value.captureDir,
     rawDir: nextRawDir,
-    captureDir: updated.captureDir,
   }
-  showToast(`已更新目录设置：原始文件位于 ${nextRawDir}/`)
-  await Promise.all([refreshLibraryTree(), refreshOrganizeOverview(true)])
+}
+
+async function refreshVaultConfig(sessionOverride?: string): Promise<VaultConfigState | null> {
+  const session = sessionOverride || workspace.value?.session
+  if (!session) return null
+  try {
+    const state = await api.getVaultConfig(session)
+    if (workspace.value?.session === session) {
+      syncWorkspaceFromVaultConfig(state)
+    }
+    return state
+  } catch {
+    return null
+  }
+}
+
+function dismissSidecarStrip() {
+  vaultStripDismissed.value = true
+  showToast('已隐藏引导条（本次会话生效，随时可在设置中配置目录角色）')
+}
+
+async function copyConfigErrorDetail() {
+  const detail = [
+    `配置文件：${effectiveConfigPath.value}`,
+    ...(vaultConfigState.value?.diagnostics || (effectiveConfigError.value ? [effectiveConfigError.value] : ['配置文件解析或字段校验失败'])),
+  ].join('\n')
+  try {
+    await navigator.clipboard.writeText(detail)
+    showToast('已复制配置文件错误详情')
+  } catch {
+    showToast('无法访问剪贴板，请手动复制')
+  }
+}
+
+async function recheckVaultConfig() {
+  const session = workspace.value?.session
+  if (!session || recheckingVaultConfig.value) return
+  recheckingVaultConfig.value = true
+  try {
+    const prevStatus = effectiveConfigStatus.value
+    const nextState = await refreshVaultConfig(session)
+    if (!nextState) {
+      showToast('重新检测配置失败，请检查文件访问权限')
+      return
+    }
+    if (nextState.configStatus === 'corrupt' || nextState.configStatus === 'migrated_missing') {
+      showToast('配置文件仍有异常，可点击「打开配置修复」重建合法配置')
+    } else if (prevStatus !== nextState.configStatus) {
+      await handleVaultConfigSaved(nextState, true)
+    } else {
+      showToast('配置文件状态正常')
+    }
+  } finally {
+    recheckingVaultConfig.value = false
+  }
+}
+
+async function copyRescuedDraft(text: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    showToast('已将未保存草稿复制到剪贴板')
+  } catch {
+    showToast('无法访问剪贴板，请稍后重试')
+  }
+}
+
+async function reconcileTabsAfterVaultConfig(state: VaultConfigState) {
+  const cfg = state.config
+  const rules = {
+    excludeDirs: cfg.excludeDirs || [],
+    rawDirs: Array.from(new Set([...(cfg.rawDirs || []), cfg.captureDir, cfg.clipsDir].filter(Boolean))),
+    wikiRoots: cfg.wikiRoots || [],
+    humanDirs: cfg.humanDirs || [],
+  }
+
   const rawSet = new Set(libraryTree.value.rawFiles.map((r) => r.path))
   const wikiMap = new Map(libraryTree.value.wikiPages.map((p) => [p.path, p.title]))
   const rawMap = new Map(libraryTree.value.rawFiles.map((r) => [r.path, r.title]))
+
   let nextActiveId = activeDocTabId.value
-  openDocTabs.value = openDocTabs.value.map((tab) => {
-    if (tab.kind !== 'page' && tab.kind !== 'raw') return tab
-    const isNowRaw = rawSet.has(tab.ref)
+  const surviving: DocTab[] = []
+  let activeWasExcluded = false
+
+  for (const tab of openDocTabs.value) {
+    if (tab.kind !== 'page' && tab.kind !== 'raw') {
+      surviving.push(tab)
+      continue
+    }
+
+    const zone = resolveVaultZone(tab.ref, rules)
+    if (zone === 'exclude') {
+      if (tab.id === activeDocTabId.value) activeWasExcluded = true
+      if (
+        dirtyEditorState.value.dirty
+        && dirtyEditorState.value.path === tab.ref
+        && dirtyEditorState.value.draft
+      ) {
+        const rescuedText = dirtyEditorState.value.draft
+        dirtyEditorState.value = { path: '', dirty: false, draft: '' }
+        showToast(
+          `《${tab.label}》所属目录已被排除并安全关闭，未保存草稿已暂存`,
+          [{ label: '复制未保存草稿', onClick: () => void copyRescuedDraft(rescuedText) }],
+        )
+      }
+      continue
+    }
+
+    const isNowRaw = zone === 'raw' || rawSet.has(tab.ref)
     const nextKind: 'page' | 'raw' = isNowRaw ? 'raw' : 'page'
     const nextId = `${nextKind}:${tab.ref}`
     if (tab.id === activeDocTabId.value) nextActiveId = nextId
     const title = isNowRaw
       ? `原文：${(rawMap.get(tab.ref) || tab.ref).slice(0, 14)}`
       : (wikiMap.get(tab.ref) || tab.label)
-    return { ...tab, id: nextId, kind: nextKind, label: title }
-  })
+    surviving.push({ ...tab, id: nextId, kind: nextKind, label: title })
+  }
+
+  openDocTabs.value = surviving
+
+  if (activeWasExcluded) {
+    if (surviving.length > 0) {
+      openDocTab(surviving[0])
+    } else {
+      activeDocTabId.value = ''
+      activeDoc.value = null
+      activePagePath.value = ''
+      activeRawPath.value = ''
+      resetRecallIfDifferentPage(undefined)
+    }
+    return
+  }
+
   activeDocTabId.value = nextActiveId
+  const curTab = surviving.find((t) => t.id === nextActiveId)
+  if (curTab && (curTab.kind === 'page' || curTab.kind === 'raw')) {
+    if (curTab.kind === 'page') activePagePath.value = curTab.ref
+    else activeRawPath.value = curTab.ref
+    await loadDocument(curTab.ref, false)
+  }
+}
+
+async function handleVaultConfigSaved(saved: VaultConfigState, silentToast = false) {
+  const session = workspace.value?.session
+  if (!session) return
+  syncWorkspaceFromVaultConfig(saved)
+  vaultStripDismissed.value = false
+  metadataPendingCount.value = null
+  if (!silentToast) {
+    showToast(`已保存目录配置（${saved.configPath}），目录树与检索范围已更新`)
+  }
+  const tasks: Promise<unknown>[] = [
+    refreshLibraryTree(false),
+    refreshWikilinkCandidates(session),
+    refreshOrganizeOverview(true),
+    refreshLintReport(true),
+  ]
+  if (activeWorkspace.value === 'graph' || knowledgeGraph.value !== null) {
+    tasks.push(refreshKnowledgeGraph())
+  }
+  await Promise.all(tasks)
+  await reconcileTabsAfterVaultConfig(saved)
+}
+
+async function handleVaultConfigReloaded(reloaded: VaultConfigState) {
+  const prevStatus = effectiveConfigStatus.value
+  syncWorkspaceFromVaultConfig(reloaded)
+  if (prevStatus !== reloaded.configStatus) {
+    await handleVaultConfigSaved(reloaded, true)
+  }
+}
+
+async function handleMetadataApplied(_result: MetadataBackfillApplyResult) {
+  const session = workspace.value?.session
+  if (!session) return
+  await Promise.all([
+    refreshOrganizeOverview(false),
+    refreshLibraryTree(false),
+    refreshWikilinkCandidates(session),
+  ])
+  void refreshLintReport(true)
   if (activeDoc.value) {
-    await loadDocument(activeDoc.value.path)
+    void loadDocument(activeDoc.value.path, true)
+  }
+}
+
+async function handleMetadataReverted(_changesetId: string) {
+  const session = workspace.value?.session
+  if (!session) return
+  await Promise.all([
+    refreshOrganizeOverview(false),
+    refreshLibraryTree(false),
+    refreshWikilinkCandidates(session),
+  ])
+  void refreshLintReport(true)
+  if (activeDoc.value) {
+    void loadDocument(activeDoc.value.path, true)
   }
 }
 
@@ -435,7 +708,18 @@ function applyWorkspace(opened: OpenedWorkspace) {
     root: opened.root,
     captureDir: opened.captureDir,
     rawDir: opened.rawDir || 'raw',
+    configStatus: opened.configStatus || 'standard_default',
+    configPath: opened.configPath || '.wikra/config.json',
+    configError: opened.configError ?? null,
+    wikiRoots: [...(opened.wikiRoots || [])],
+    rawDirs: [...(opened.rawDirs || [])],
+    newPageDir: opened.newPageDir ?? null,
   }
+  vaultConfigState.value = null
+  vaultStripDismissed.value = false
+  metadataPendingCount.value = null
+  dirtyEditorState.value = { path: '', dirty: false, draft: '' }
+  wikilinkDisambig.value = null
   onboardingOpen.value = false
   activeWorkspace.value = 'docs'
   docLeftMode.value = 'library'
@@ -470,6 +754,7 @@ function applyWorkspace(opened: OpenedWorkspace) {
 
 async function refreshAllData(session: string, openInitialDoc = false) {
   await Promise.all([
+    refreshVaultConfig(session),
     refreshIntegrations(session),
     refreshLibraryTree(openInitialDoc),
     refreshInboxList(),
@@ -808,10 +1093,16 @@ function switchWorkspace(ws: 'library' | 'inbox' | 'organize' | 'graph') {
 async function handleCreateWikiPage(nameOrPath: string) {
   const session = workspace.value?.session
   if (!session || creatingPage.value) return
-  const relPath = slugifyMarkdownPath(nameOrPath)
+  const relPath = slugifyMarkdownPath(nameOrPath, {
+    newPageDir: vaultConfigState.value?.config.newPageDir ?? workspace.value?.newPageDir ?? null,
+    conceptDir: vaultConfigState.value?.config.typeDirs?.concept ?? null,
+    wikiRoots: effectiveWikiRoots.value,
+    configStatus: effectiveConfigStatus.value,
+  })
   if (!relPath) return
   const title = nameOrPath.replace(/\.md$/i, '').split('/').pop()?.trim() || '新建知识页'
-  const initialBody = `---\ntype: concept\ntags: []\nwikra-core: false\n---\n\n# ${title}\n\n## 核心要点\n\n`
+  const today = localIsoDate()
+  const initialBody = `---\ntype: concept\ncreated: ${today}\ntags: []\nwikra-core: false\n---\n\n# ${title}\n\n## 核心要点\n\n`
   creatingPage.value = true
   try {
     const created = await api.createMarkdownDocument(session, relPath, initialBody)
@@ -895,30 +1186,87 @@ function closeEvidenceSplit() {
   evidenceRawDoc.value = null
 }
 
-function handleOpenWikilink(target: string) {
-  const normalized = target.trim().toLowerCase()
-  const matchedWiki = libraryTree.value.wikiPages.find(
+async function handleOpenWikilink(target: string) {
+  const cleanTarget = target.trim()
+  if (!cleanTarget) return
+  const session = workspace.value?.session
+
+  if (session) {
+    try {
+      const resolution = await api.resolveWikilink(session, activeDoc.value?.path || '', cleanTarget)
+      if (resolution.status === 'unique' && resolution.matches[0]) {
+        wikilinkDisambig.value = null
+        void openWikiPage(resolution.matches[0].path)
+        return
+      }
+      if (resolution.status === 'ambiguous' && resolution.matches.length > 1) {
+        wikilinkDisambig.value = { target: cleanTarget, matches: resolution.matches }
+        return
+      }
+    } catch {
+      // Fallback to local disambiguating lookup below.
+    }
+  }
+
+  const normalized = cleanTarget.toLowerCase()
+  const wikiMatches = libraryTree.value.wikiPages.filter(
     (p) =>
       p.path.toLowerCase() === normalized
       || p.path.toLowerCase() === `${normalized}.md`
       || p.title.toLowerCase() === normalized
       || p.path.toLowerCase().endsWith(`/${normalized}.md`),
   )
-  if (matchedWiki) {
-    void openWikiPage(matchedWiki.path)
+  if (wikiMatches.length === 1) {
+    void openWikiPage(wikiMatches[0].path)
     return
   }
-  const matchedRaw = libraryTree.value.rawFiles.find(
+  if (wikiMatches.length > 1) {
+    wikilinkDisambig.value = {
+      target: cleanTarget,
+      matches: wikiMatches.map((m) => ({
+        path: m.path,
+        title: m.title,
+        typeLabel: m.typeLabel || (m.zone === 'human' ? '人工文档' : '知识页'),
+        updatedAt: m.updatedAt,
+      })),
+    }
+    return
+  }
+
+  const rawMatches = libraryTree.value.rawFiles.filter(
     (r) =>
       r.path.toLowerCase() === normalized
       || r.path.toLowerCase() === `${normalized}.md`
-      || r.title.toLowerCase() === normalized,
+      || r.title.toLowerCase() === normalized
+      || r.path.toLowerCase().endsWith(`/${normalized}.md`),
   )
-  if (matchedRaw) {
-    void openRawFile(matchedRaw.path)
+  if (rawMatches.length === 1) {
+    void openRawFile(rawMatches[0].path)
     return
   }
-  showToast(`未找到本地文档「${target}」`)
+  if (rawMatches.length > 1) {
+    wikilinkDisambig.value = {
+      target: cleanTarget,
+      matches: rawMatches.map((r) => ({
+        path: r.path,
+        title: r.title,
+        typeLabel: r.kindLabel || '原始文件',
+        updatedAt: r.createdAt,
+      })),
+    }
+    return
+  }
+
+  showToast(`未找到本地文档「${cleanTarget}」`)
+}
+
+function selectDisambigTarget(match: WikilinkMatch) {
+  wikilinkDisambig.value = null
+  if (libraryTree.value.rawFiles.some((r) => r.path === match.path)) {
+    void openRawFile(match.path)
+  } else {
+    void openWikiPage(match.path)
+  }
 }
 
 async function handleOpenObsidian(path: string) {
@@ -1354,7 +1702,19 @@ async function openQuickCapture() {
 
 function handleGlobalKeydown(e: KeyboardEvent) {
   if (e.isComposing || e.keyCode === 229) return
-  if (settingsOpen.value || onboardingOpen.value || bufferModalOpen.value) return
+  if (wikilinkDisambig.value && e.key === 'Escape') {
+    e.preventDefault()
+    wikilinkDisambig.value = null
+    return
+  }
+  if (
+    settingsOpen.value
+    || onboardingOpen.value
+    || bufferModalOpen.value
+    || vaultMappingOpen.value
+    || metadataBackfillOpen.value
+    || wikilinkDisambig.value
+  ) return
   if (e.ctrlKey && e.key.toLowerCase() === 'k') {
     e.preventDefault()
     searchInputEl.value?.focus()
@@ -1459,7 +1819,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="app-shell">
+  <div class="app-shell" :class="{ 'has-vault-strip': Boolean(vaultStripKind) }">
     <!-- Frameless Top Bar with Dual Explicit Drag Hotzones -->
     <header class="topbar">
       <div class="brand-mark">
@@ -1592,6 +1952,81 @@ onUnmounted(() => {
       </div>
     </header>
 
+    <!-- Non-Blocking P0.5 Vault Status Strip (Sidecar / Corrupt / MigratedMissing) -->
+    <div
+      v-if="vaultStripKind === 'sidecar'"
+      class="vault-status-strip sidecar"
+      role="status"
+    >
+      <div class="vault-strip-main">
+        <span style="color:var(--info);margin-top:2px;display:inline-flex;">
+          <UiIcon name="shield" size="sm" />
+        </span>
+        <span>
+          <strong>当前仅本地浏览（旁挂只读态）：</strong>原有目录仅本地浏览与搜索，AI 不改写、MCP 外部不可见
+        </span>
+      </div>
+      <div class="vault-strip-actions">
+        <button type="button" class="btn active-toggle xs" @click="vaultMappingOpen = true">
+          配置目录角色
+        </button>
+        <button type="button" class="btn quiet xs" @click="dismissSidecarStrip">
+          暂不配置（本次隐藏）
+        </button>
+      </div>
+    </div>
+
+    <div
+      v-else-if="vaultStripKind === 'corrupt'"
+      class="vault-status-strip corrupt"
+      role="alert"
+    >
+      <div class="vault-strip-main">
+        <span style="color:var(--error);margin-top:2px;display:inline-flex;">
+          <UiIcon name="alert" size="sm" />
+        </span>
+        <span>
+          <strong>知识库配置文件无法读取（<code class="mono">{{ effectiveConfigPath }}</code>）：</strong>
+          {{ effectiveConfigError || '配置文件格式或字段校验有误' }}。当前已暂停 AI 整理与外部读取，本地浏览与正文复制不受影响。
+        </span>
+      </div>
+      <div class="vault-strip-actions">
+        <button type="button" class="btn danger-outline xs" @click="vaultMappingOpen = true">
+          打开配置修复
+        </button>
+        <button type="button" class="btn xs" :disabled="recheckingVaultConfig" @click="recheckVaultConfig">
+          {{ recheckingVaultConfig ? '检测中…' : '重新检测' }}
+        </button>
+        <button type="button" class="btn quiet xs" @click="copyConfigErrorDetail">
+          复制错误详情
+        </button>
+      </div>
+    </div>
+
+    <div
+      v-else-if="vaultStripKind === 'migrated_missing'"
+      class="vault-status-strip corrupt"
+      role="alert"
+    >
+      <div class="vault-strip-main">
+        <span style="color:var(--error);margin-top:2px;display:inline-flex;">
+          <UiIcon name="alert" size="sm" />
+        </span>
+        <span>
+          <strong>未找到此前已启用的配置文件（<code class="mono">{{ effectiveConfigPath }}</code>）：</strong>
+          为防权限放宽，当前已暂停 AI 整理与外部读取，本地浏览与正文复制不受影响。
+        </span>
+      </div>
+      <div class="vault-strip-actions">
+        <button type="button" class="btn danger-outline xs" @click="vaultMappingOpen = true">
+          打开配置修复
+        </button>
+        <button type="button" class="btn xs" :disabled="recheckingVaultConfig" @click="recheckVaultConfig">
+          {{ recheckingVaultConfig ? '检测中…' : '重新检测' }}
+        </button>
+      </div>
+    </div>
+
     <!-- Main Workspace Body -->
     <div class="workspace-body">
       <nav class="nav-rail" aria-label="主导航">
@@ -1694,6 +2129,8 @@ onUnmounted(() => {
           :tree="libraryTree"
           :vault-root="workspace.root"
           :raw-dir="effectiveRawDir"
+          :config-status="effectiveConfigStatus"
+          :default-new-page-dir="defaultNewPageDir"
           :loading="libraryLoading"
           :active-tab-id="activeDocTabId"
           :creating="creatingPage"
@@ -1701,6 +2138,7 @@ onUnmounted(() => {
           @open-wiki="openWikiPage"
           @open-raw="openRawFile"
           @create-page="handleCreateWikiPage"
+          @open-vault-mapping="vaultMappingOpen = true"
         />
 
         <InboxSidebar
@@ -1748,6 +2186,9 @@ onUnmounted(() => {
             :filter-page-path="lintFilterPagePath"
             :active-wiki-path="activePagePath"
             :wiki-pages="libraryTree.wikiPages"
+            :wiki-roots="effectiveWikiRoots"
+            :config-status="effectiveConfigStatus"
+            :metadata-pending-count="metadataPendingCount"
             :rollback-feedback-by-cs="rollbackFeedbackByCs"
             :revert-blocked-by-cs="revertBlockedByCs"
             @go-library="switchWorkspace('library')"
@@ -1762,6 +2203,7 @@ onUnmounted(() => {
             @lint-updated="handleLintUpdated"
             @review-decided="handleReviewDecided"
             @escalated-conflict="handleEscalatedConflict"
+            @open-metadata-backfill="metadataBackfillOpen = true"
             @toast="showToast"
           />
 
@@ -1818,6 +2260,7 @@ onUnmounted(() => {
             @toggle-width="toggleDocWidth"
             @open-external-url="handleOpenExternalUrl"
             @open-wiki="openWikiPage"
+            @open-wikilink="handleOpenWikilink"
             @reorganize="handleReorganizeRaw"
           />
 
@@ -1853,6 +2296,7 @@ onUnmounted(() => {
             @reload-doc="loadDocument($event, false)"
             @dismiss-external="activeDoc && (externalChangedPaths = { ...externalChangedPaths, [activeDoc.path]: false })"
             @toggle-task="handleToggleTask"
+            @dirty-change="dirtyEditorState = $event"
             @toast="showToast"
           />
         </main>
@@ -1866,6 +2310,7 @@ onUnmounted(() => {
           :active-inbox="activeInbox"
           :wiki-title-map="wikiTitleMap"
           :raw-dir="effectiveRawDir"
+          :raw-dirs="effectiveRawDirs"
           :raw-files="libraryTree.rawFiles"
           :changesets="organizeOverview?.changesets || []"
           :chat-mode="chatMode"
@@ -1891,7 +2336,16 @@ onUnmounted(() => {
     <footer class="statusbar">
       <div class="status-group">
         <span v-if="workspace">
-          本地库：{{ vaultName }}（{{ libraryTree.wikiPages.length }} 篇知识 · {{ libraryTree.rawFiles.length }} 篇原文）
+          本地库：{{ vaultName }}
+          <template v-if="effectiveConfigStatus === 'sidecar'">
+            · 仅本地浏览（{{ libraryTree.wikiPages.length }} 篇本地文档）
+          </template>
+          <template v-else-if="isConfigAbnormal">
+            · <span class="status-dot err" />配置文件异常 · 已暂停 AI 与外部读取
+          </template>
+          <template v-else>
+            （{{ wikiZonePageCount }} 篇知识 · {{ libraryTree.rawFiles.length }} 篇原文）
+          </template>
         </span>
         <span v-else>未打开本地知识库</span>
       </div>
@@ -1927,6 +2381,8 @@ onUnmounted(() => {
       :vault-root="workspace?.root || ''"
       :raw-dir="effectiveRawDir"
       :capture-dir="workspace?.captureDir || ''"
+      :vault-config-state="vaultConfigState"
+      :vault-mapping-open="vaultMappingOpen"
       :settings="settings"
       :hotkey="hotkey"
       :hotkey-busy="hotkeyBusy"
@@ -1934,10 +2390,35 @@ onUnmounted(() => {
       @close="settingsOpen = false"
       @settings-saved="handleSettingsSaved"
       @integrations-updated="(cfg: IntegrationsConfig) => { modelConfig = cfg.model; memoryConfig = cfg.memory }"
-      @workspace-dirs-updated="handleWorkspaceDirsUpdated"
       @hotkey-request="updateHotkey"
       @open-onboarding="settingsOpen = false; onboardingOpen = true"
+      @open-vault-mapping="vaultMappingOpen = true"
       @index-rebuilt="refreshLibraryTree()"
+    />
+
+    <VaultMappingModal
+      :open="vaultMappingOpen"
+      :desktop="Boolean(desktopWindow)"
+      :session="workspace?.session || ''"
+      :vault-root="workspace?.root || ''"
+      :vault-name="vaultName"
+      :stacked="settingsOpen"
+      @close="vaultMappingOpen = false"
+      @saved="handleVaultConfigSaved"
+      @reloaded="handleVaultConfigReloaded"
+      @toast="showToast"
+    />
+
+    <MetadataBackfillModal
+      :open="metadataBackfillOpen"
+      :session="workspace?.session || ''"
+      :wiki-roots="effectiveWikiRoots"
+      @close="metadataBackfillOpen = false"
+      @open-wiki="openWikiPage"
+      @scanned="metadataPendingCount = $event"
+      @applied="handleMetadataApplied"
+      @reverted="handleMetadataReverted"
+      @toast="showToast"
     />
 
     <VaultOnboardingModal
@@ -1959,6 +2440,48 @@ onUnmounted(() => {
       @cancel-item="handleCancelBufferItem"
       @flush-now="handleFlushBufferNow"
     />
+
+    <!-- Global Wikilink Disambiguation Modal (when multiple docs share a name) -->
+    <div
+      v-if="wikilinkDisambig"
+      class="overlay-layer"
+      role="dialog"
+      aria-modal="true"
+      :aria-label="`「${wikilinkDisambig.target}」同名文档选择`"
+      @click.self="wikilinkDisambig = null"
+    >
+      <div class="modal-window compact">
+        <div class="hud-head">
+          <strong style="font-size:13.5px;">
+            「{{ wikilinkDisambig.target }}」匹配到 {{ wikilinkDisambig.matches.length }} 篇同名文档
+          </strong>
+          <button
+            type="button"
+            class="icon-btn"
+            aria-label="关闭同名选择"
+            @click="wikilinkDisambig = null"
+          >&times;</button>
+        </div>
+        <div class="modal-body" style="gap:6px;padding:12px 14px;">
+          <button
+            v-for="m in wikilinkDisambig.matches"
+            :key="m.path"
+            type="button"
+            class="disambig-item"
+            @click="selectDisambigTarget(m)"
+          >
+            <div class="row-between" style="width:100%;">
+              <strong style="font-size:12.5px;">{{ m.title }}</strong>
+              <span class="pill">{{ m.typeLabel || '文档' }}</span>
+            </div>
+            <div class="row-between" style="width:100%;font-size:11px;color:var(--muted);">
+              <span class="mono" style="word-break:break-all;">{{ m.path }}</span>
+              <span style="flex:none;">{{ shortDate(m.updatedAt) }}</span>
+            </div>
+          </button>
+        </div>
+      </div>
+    </div>
 
     <!-- Top-Center Toast Region -->
     <div class="toast-region" aria-live="polite">

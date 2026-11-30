@@ -1,16 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, Prefix};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::{fs, io};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
 use crate::dto::{NoteDetailDto, NoteSummaryDto, OrganizeResultDto};
-use crate::workspace::{
-    DEFAULT_CAPTURE_DIR, DEFAULT_RAW_DIR, WorkspaceFiles, normalize_workspace_subdir,
-    replace_markdown,
+use crate::vault_config::{
+    ConfigStatus, LoadedVaultConfig, VaultConfig, Zone, in_dir, normalize_path,
 };
+use crate::workspace::{DEFAULT_CAPTURE_DIR, DEFAULT_RAW_DIR, WorkspaceFiles, replace_markdown};
 
 mod search;
 pub(crate) use search::SearchReader;
@@ -34,7 +34,7 @@ pub struct StorageError {
     pub stage: &'static str,
     pub operation_id: Option<String>,
     pub retryable: bool,
-    pub safe_message: &'static str,
+    pub safe_message: String,
     pub technical_detail: String,
 }
 
@@ -51,7 +51,7 @@ pub(crate) fn error(
     stage: &'static str,
     operation_id: Option<&str>,
     retryable: bool,
-    safe_message: &'static str,
+    safe_message: impl Into<String>,
     detail: impl std::fmt::Display,
 ) -> StorageError {
     StorageError {
@@ -59,7 +59,7 @@ pub(crate) fn error(
         stage,
         operation_id: operation_id.map(str::to_owned),
         retryable,
-        safe_message,
+        safe_message: safe_message.into(),
         technical_detail: detail.to_string(),
     }
 }
@@ -106,8 +106,7 @@ pub struct Storage {
 pub(crate) struct WorkspaceStorage {
     files: Arc<WorkspaceFiles>,
     search_build: Arc<Mutex<()>>,
-    raw_dir: String,
-    capture_dir: String,
+    vault: Arc<RwLock<LoadedVaultConfig>>,
     workspace_id: String,
 }
 
@@ -116,9 +115,20 @@ impl WorkspaceStorage {
         self.files.database_path()
     }
 
-    pub(crate) fn update_dirs(&mut self, raw_dir: String, capture_dir: String) {
-        self.raw_dir = raw_dir;
-        self.capture_dir = capture_dir;
+    pub(crate) fn loaded_vault(&self) -> LoadedVaultConfig {
+        self.vault.read().unwrap().clone()
+    }
+
+    pub(crate) fn allows_model_source(&self, path: &str) -> bool {
+        let loaded = self.vault.read().unwrap();
+        let path = physical_path(path);
+        let allowed = |key: &str| {
+            !loaded.config.is_meta_path(key)
+                && matches!(loaded.config.classify(key), Zone::Raw | Zone::Wiki)
+        };
+        !loaded.status.needs_repair()
+            && allowed(path)
+            && self.files.location_key(path).is_ok_and(|key| allowed(&key))
     }
 
     pub(crate) fn with_storage<T, E: From<StorageError>>(
@@ -149,7 +159,7 @@ impl WorkspaceStorage {
 }
 
 fn connect(path: &Path, create: bool) -> Result<Connection, StorageError> {
-    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
     if create {
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
     }
@@ -183,7 +193,6 @@ impl Storage {
         } else {
             capture_dir
         };
-        let capture_dir = files.capture_key(capture_dir).map_err(open_error)?;
         let mut connection = connect(files.database_path(), true)?;
 
         let version: i64 = connection
@@ -291,27 +300,41 @@ impl Storage {
                 ));
             }
         }
-        tx.execute(
-            UPSERT_WORKSPACE_SETTING,
-            params!["capture_dir", &capture_dir],
-        )
-        .map_err(migration_error)?;
-        let raw_dir = tx
-            .query_row(
-                "SELECT value FROM workspace_settings WHERE key = 'raw_dir'",
-                [],
-                |row| {
-                    Ok(row
-                        .get_ref(0)?
-                        .as_str()
-                        .ok()
-                        .and_then(|value| normalize_workspace_subdir(Path::new(value)).ok()))
-                },
+        let preferred_capture = capture_dir
+            .to_str()
+            .and_then(|path| normalize_path(path).ok());
+        let loaded = LoadedVaultConfig::load(
+            &files,
+            Some(&tx),
+            preferred_capture.as_deref().unwrap_or(DEFAULT_CAPTURE_DIR),
+        );
+        if preferred_capture.is_none()
+            && matches!(
+                loaded.status,
+                ConfigStatus::Sidecar | ConfigStatus::StandardDefault
             )
-            .optional()
-            .map_err(migration_error)?
-            .flatten()
-            .unwrap_or_else(|| DEFAULT_RAW_DIR.to_owned());
+        {
+            return Err(error(
+                "INVALID_INPUT",
+                "workspace",
+                None,
+                false,
+                "请选择工作区内的随手记目录",
+                "",
+            ));
+        }
+        if is_new
+            && matches!(
+                loaded.status,
+                ConfigStatus::StandardDefault | ConfigStatus::Sidecar
+            )
+        {
+            tx.execute(
+                UPSERT_WORKSPACE_SETTING,
+                params!["capture_dir", loaded.config.capture_dir],
+            )
+            .map_err(migration_error)?;
+        }
         let workspace_id = tx
             .query_row(
                 "SELECT value FROM workspace_settings WHERE key = 'id'",
@@ -326,13 +349,13 @@ impl Storage {
                 [],
             )
             .map_err(|e| database_error("recover_jobs", None, e))?;
+        *files.vault.write().unwrap() = loaded;
         Ok(Self {
             connection,
             workspace: WorkspaceStorage {
+                vault: files.vault.clone(),
                 files: Arc::new(files),
                 search_build: Arc::default(),
-                raw_dir,
-                capture_dir,
                 workspace_id,
             },
         })
@@ -346,16 +369,60 @@ impl Storage {
         &self.workspace.workspace_id
     }
 
-    pub(crate) fn raw_dir(&self) -> &str {
-        &self.workspace.raw_dir
+    pub(crate) fn loaded_vault(&self) -> LoadedVaultConfig {
+        self.workspace.loaded_vault()
     }
 
-    pub(crate) fn clips_dir(&self) -> String {
-        format!("{}/clips", self.raw_dir())
+    pub(crate) fn path_is_visible(&self, path: &str) -> bool {
+        let loaded = self.workspace.vault.read().unwrap();
+        self.workspace
+            .files
+            .path_allows(physical_path(path), &loaded.config, |zone| {
+                zone != Zone::Exclude
+            })
     }
 
-    pub(crate) fn capture_dir(&self) -> &str {
-        &self.workspace.capture_dir
+    pub(crate) fn allows_model_source(&self, path: &str) -> bool {
+        if self.workspace.allows_model_source(path) {
+            return true;
+        }
+        let loaded = self.workspace.vault.read().unwrap();
+        if !matches!(
+            loaded.status,
+            ConfigStatus::StandardDefault | ConfigStatus::Sidecar
+        ) {
+            return false;
+        }
+        let path = physical_path(path);
+        let Some(key) = (!loaded.config.is_excluded(path))
+            .then(|| self.workspace.files.location_key(path).ok())
+            .flatten()
+        else {
+            return false;
+        };
+        !loaded.config.is_excluded(&key) && is_capture(&self.connection, &key)
+    }
+
+    pub(crate) fn raw_dir(&self) -> String {
+        self.workspace
+            .vault
+            .read()
+            .unwrap()
+            .config
+            .raw_dirs
+            .first()
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_RAW_DIR.into())
+    }
+
+    pub(crate) fn capture_dir(&self) -> String {
+        self.workspace
+            .vault
+            .read()
+            .unwrap()
+            .config
+            .capture_dir
+            .clone()
     }
 
     pub(crate) fn set_workspace_dirs(
@@ -363,45 +430,75 @@ impl Storage {
         raw_dir: &Path,
         capture_dir: Option<&Path>,
     ) -> Result<(String, String), StorageError> {
-        let dir_error = |err| {
-            error(
-                "WRITE_FAILED",
+        let loaded = self.read_vault_config();
+        if loaded.status.needs_repair() {
+            return Err(error(
+                "INVALID_INPUT",
                 "workspace",
                 None,
-                true,
-                "无法使用指定的工作区子目录，请检查路径和访问权限",
-                err,
-            )
-        };
-        let raw_dir = self
-            .workspace
-            .files
-            .capture_key(raw_dir)
-            .map_err(dir_error)?;
-        let capture_dir = capture_dir
-            .map(|path| self.workspace.files.capture_key(path))
-            .transpose()
-            .map_err(dir_error)?
-            .unwrap_or_else(|| self.workspace.capture_dir.clone());
-
-        let db = |err| database_error("workspace", None, err);
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db)?;
-        tx.execute(UPSERT_WORKSPACE_SETTING, params!["raw_dir", &raw_dir])
-            .map_err(db)?;
-        if capture_dir != self.workspace.capture_dir {
-            tx.execute(
-                UPSERT_WORKSPACE_SETTING,
-                params!["capture_dir", &capture_dir],
-            )
-            .map_err(db)?;
+                false,
+                "请先修复目录角色配置",
+                "",
+            ));
         }
-        tx.commit().map_err(db)?;
-        self.workspace
-            .update_dirs(raw_dir.clone(), capture_dir.clone());
+        let path = |path: &Path| -> Result<String, StorageError> {
+            path.to_str()
+                .and_then(|path| normalize_path(path).ok())
+                .ok_or_else(|| {
+                    error(
+                        "INVALID_INPUT",
+                        "workspace",
+                        None,
+                        false,
+                        "请选择工作区内的子目录",
+                        "",
+                    )
+                })
+        };
+        let raw_dir = path(raw_dir)?;
+        let mut config = loaded.config;
+        if let Some(first) = config.raw_dirs.first_mut() {
+            *first = raw_dir.clone();
+        } else {
+            config.raw_dirs.push(raw_dir.clone());
+        }
+        if let Some(capture_dir) = capture_dir {
+            config.capture_dir = path(capture_dir)?;
+        }
+        let capture_dir = config.capture_dir.clone();
+        self.persist_vault_config(&loaded.revision, config)?;
         Ok((raw_dir, capture_dir))
+    }
+
+    pub(crate) fn init_standard_vault(&mut self) -> Result<(), StorageError> {
+        let loaded = self.read_vault_config();
+        if loaded.status.needs_repair() {
+            return Err(error(
+                "INVALID_INPUT",
+                "workspace",
+                None,
+                false,
+                "请先修复目录角色配置",
+                "",
+            ));
+        }
+        if loaded.status != ConfigStatus::Configured {
+            self.workspace
+                .files
+                .initialize_standard_layout()
+                .map_err(|err| {
+                    error(
+                        "WRITE_FAILED",
+                        "workspace",
+                        None,
+                        true,
+                        "无法初始化标准知识库",
+                        err,
+                    )
+                })?;
+            self.persist_vault_config(&loaded.revision, VaultConfig::standard())?;
+        }
+        Ok(())
     }
 
     pub(crate) fn workspace_files(&self) -> Arc<WorkspaceFiles> {
@@ -543,7 +640,7 @@ impl Storage {
     }
 
     pub(crate) fn is_in_capture_dir(&self, key: &str) -> bool {
-        is_in_capture_dir(key, self.capture_dir())
+        is_in_capture_dir(key, &self.capture_dir())
     }
 
     pub(crate) fn capture_paths(&self) -> Result<HashSet<String>, StorageError> {
@@ -631,6 +728,9 @@ impl Storage {
             let id: String = row.get(0).map_err(read_error)?;
             let source_id: String = row.get(1).map_err(read_error)?;
             let path: String = row.get(2).map_err(read_error)?;
+            if !self.path_is_visible(&path) {
+                continue;
+            }
             let block_id: Option<String> = row.get(3).map_err(read_error)?;
             let captured_at: String = row.get(4).map_err(read_error)?;
             let fallback_title: String = row.get(5).map_err(read_error)?;
@@ -1286,6 +1386,7 @@ impl Storage {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
+        let loaded = self.workspace.vault.read().unwrap();
         let body_hash = revision_hash(body.as_bytes());
         let existing = tx.query_row(
             "SELECT id, source_id, content_hash, relative_path, saved_at, draft_id, draft_revision, body_hash
@@ -1357,11 +1458,16 @@ impl Storage {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .map_err(db_error)?;
-        let relative_path = format!("{}/{date}.md", self.workspace.capture_dir);
+        let relative_path = format!("{}/{date}.md", loaded.config.capture_dir);
         let (relative_path, path) = self
             .workspace
             .files
-            .markdown_target(&relative_path)
+            .markdown_target_with(
+                &relative_path,
+                &loaded.config,
+                |zone| zone == Zone::Raw,
+                true,
+            )
             .map_err(file_error)?;
         // A directory or file link can resolve to a daily file at the workspace root.
         if path.parent() == Some(self.workspace.files.root_path()) {
@@ -1482,8 +1588,7 @@ pub(crate) fn physical_path(path: &str) -> &str {
 }
 
 pub(crate) fn is_in_capture_dir(key: &str, capture_dir: &str) -> bool {
-    key.strip_prefix(capture_dir)
-        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+    in_dir(key, capture_dir)
 }
 
 fn is_capture(conn: &Connection, path: &str) -> bool {
@@ -1548,13 +1653,22 @@ fn block_span<'a>(text: &'a str, id: &str) -> Option<(usize, usize, &'a str)> {
 }
 
 fn read_source_bytes(files: &WorkspaceFiles, path: &str) -> io::Result<Vec<u8>> {
-    if let Some((path, marker)) = path.split_once(NOTE_ANCHOR) {
-        let text = String::from_utf8(files.read_markdown(path)?).map_err(io::Error::other)?;
+    let loaded = files.vault.read().unwrap();
+    let (_, file) = files.markdown_file_with(physical_path(path), &loaded.config, |zone| {
+        zone != Zone::Exclude
+    })?;
+    read_source_file(&file, path)
+}
+
+fn read_source_file(file: &Path, locator: &str) -> io::Result<Vec<u8>> {
+    let bytes = fs::read(file)?;
+    if let Some((_, marker)) = locator.split_once(NOTE_ANCHOR) {
+        let text = String::from_utf8(bytes).map_err(io::Error::other)?;
         let body = block_body(&text, marker)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "capture block is missing"))?;
         Ok(body.as_bytes().to_vec())
     } else {
-        files.read_markdown(path)
+        Ok(bytes)
     }
 }
 
@@ -1597,7 +1711,7 @@ pub(crate) fn note_preview(body: &str) -> String {
     body.trim().chars().take(180).collect()
 }
 
-fn revision_hash(bytes: &[u8]) -> String {
+pub(crate) fn revision_hash(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -1815,7 +1929,7 @@ pub(crate) mod tests {
             let dir = TestDir::new();
             let mut storage = Storage::open(&dir.0, Path::new(input), ".flash-test").unwrap();
             assert_eq!(storage.capture_dir(), "notes");
-            assert!(dir.0.join("notes").is_dir());
+            assert!(!dir.0.join("notes").exists());
 
             storage.save_draft("draft", 1, "默认目录正文").unwrap();
             let saved = storage
@@ -1836,7 +1950,7 @@ pub(crate) mod tests {
         let dir = TestDir::new();
         let mut storage = Storage::open(&dir.0, Path::new("journal/daily"), ".flash-test").unwrap();
         assert_eq!(storage.capture_dir(), "journal/daily");
-        assert!(dir.0.join("journal/daily").is_dir());
+        assert!(!dir.0.join("journal/daily").exists());
 
         storage.save_draft("draft", 1, "嵌套目录正文").unwrap();
         let saved = storage
@@ -1856,6 +1970,7 @@ pub(crate) mod tests {
             .query_row("SELECT date('now','localtime')", [], |row| row.get(0))
             .unwrap();
         let file = dir.0.join(format!("notes/{today}.md"));
+        fs::create_dir(dir.0.join("notes")).unwrap();
         fs::write(&file, "手工记录\r\n保留原文").unwrap();
 
         storage
@@ -2015,7 +2130,7 @@ pub(crate) mod tests {
             .update_note(&detail.locator, &detail.content_hash, " \r\n")
             .unwrap_err();
         assert_eq!(
-            (err.code, err.safe_message),
+            (err.code, err.safe_message.as_str()),
             ("INVALID_INPUT", "笔记正文不能为空")
         );
         assert_eq!(fs::read_to_string(&file).unwrap(), before);
@@ -2166,7 +2281,7 @@ pub(crate) mod tests {
             .query_row("SELECT date('now','localtime')", [], |row| row.get(0))
             .unwrap();
         let blocked = dir.0.join(format!("notes/{today}.md"));
-        fs::create_dir(&blocked).unwrap();
+        fs::create_dir_all(&blocked).unwrap();
         storage.save_draft("draft", 1, "待重试版本").unwrap();
         assert!(
             storage
@@ -2189,7 +2304,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn workspace_can_move_and_reopen_with_a_different_save_directory() {
+    fn workspace_can_move_preserving_its_save_directory_until_reconfigured() {
         let dir = TestDir::new();
         let parent = dir.0.join("before");
         let root = parent.join("notes");
@@ -2201,9 +2316,13 @@ pub(crate) mod tests {
         let moved = dir.0.join("after");
         fs::rename(&parent, &moved).unwrap();
 
-        let storage =
+        let mut storage =
             Storage::open(&moved.join("notes"), Path::new("journal"), ".flash-test").unwrap();
         assert_eq!(storage.workspace_id(), id);
+        assert_eq!(storage.capture_dir(), "notes");
+        storage
+            .set_workspace_dirs(Path::new("raw"), Some(Path::new("journal")))
+            .unwrap();
         assert_eq!(storage.capture_dir(), "journal");
         assert_eq!(storage.load_draft("draft").unwrap().unwrap().body, "迁移中");
     }
@@ -2211,6 +2330,7 @@ pub(crate) mod tests {
     #[test]
     fn migrates_v4_capture_and_model_data_without_rewriting_markdown() {
         let dir = TestDir::new();
+        fs::create_dir(dir.0.join("wiki")).unwrap();
         let state = dir.0.join(".flash-test");
         fs::create_dir(&state).unwrap();
         let db = Connection::open(state.join("state.sqlite")).unwrap();
@@ -2283,8 +2403,8 @@ pub(crate) mod tests {
                 start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, source_excerpt TEXT NOT NULL, entry_text TEXT NOT NULL,
                 task_id TEXT, dependency TEXT, undoes TEXT
              );
-             INSERT INTO wiki_changes VALUES ('w1','k1','Wiki.md','wiki','deferred','h1','h2','before','after','old.md','rev',1,1,'原文','同步决策',NULL,NULL,NULL);
-             INSERT INTO wiki_targets VALUES ('Wiki.md','wiki');",
+             INSERT INTO wiki_changes VALUES ('w1','k1','wiki/Wiki.md','wiki','deferred','h1','h2','before','after','old.md','rev',1,1,'原文','同步决策',NULL,NULL,NULL);
+             INSERT INTO wiki_targets VALUES ('wiki/Wiki.md','wiki');",
         )
         .unwrap();
         drop(db);
@@ -2332,7 +2452,7 @@ pub(crate) mod tests {
         assert_eq!(storage.workspace_id(), "old-workspace");
         assert_eq!(
             storage.wiki_targets().unwrap(),
-            [("wiki".into(), "Wiki.md".into())]
+            [("wiki".into(), "wiki/Wiki.md".into())]
         );
         assert_eq!(
             storage.credential_reference("model").unwrap().as_deref(),

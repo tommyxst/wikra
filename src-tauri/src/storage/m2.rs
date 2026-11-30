@@ -205,7 +205,7 @@ impl Storage {
                 continue;
             };
             for row in rows.flatten() {
-                if seen.insert(row.0.clone()) {
+                if self.allows_model_source(&row.0) && seen.insert(row.0.clone()) {
                     snippets.push(json!({
                         "path": row.0,
                         "capturedAt": row.1,
@@ -255,6 +255,9 @@ impl Storage {
             Ok(value) => value,
             Err(err) => return self.fail_organize_job(&job.job_id, &job.note_id, &err),
         };
+        if !self.organize_input_allowed(job) {
+            return self.fail_organize_job(&job.job_id, &job.note_id, "整理资料的目录权限已变更");
+        }
         let db_err = |e| database_error("organize_complete", Some(&job.note_id), e);
         let tx = self
             .connection
@@ -336,6 +339,9 @@ impl Storage {
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && !s.starts_with("viking://"));
+                if other_path.is_some_and(|path| !self.allows_model_source(path)) {
+                    continue;
+                }
                 let _ = self.create_conflict_if_new(
                     topic,
                     "已有记录",
@@ -370,6 +376,25 @@ impl Storage {
         }
 
         Ok(())
+    }
+
+    pub(crate) fn organize_input_allowed(&self, input: &OrganizeJobInput) -> bool {
+        self.allows_model_source(&input.locator)
+            && input
+                .wiki_targets
+                .iter()
+                .all(|target| self.allows_model_source(target))
+            && input
+                .related
+                .iter()
+                .filter_map(|item| item["path"].as_str())
+                .all(|path| {
+                    if path.starts_with("viking://") {
+                        self.memory_uri_allowed(path)
+                    } else {
+                        self.allows_model_source(path)
+                    }
+                })
     }
 
     pub(crate) fn toggle_organized_task(
@@ -573,6 +598,7 @@ mod tests {
     #[test]
     fn background_organize_filters_hallucinated_fields_keeps_micro_edit_and_retries() {
         let dir = TestDir::new();
+        fs::create_dir(dir.0.join("wiki")).unwrap();
         let mut storage = Storage::open(&dir.0, Path::new("."), ".state").unwrap();
         storage
             .set_model_config(
@@ -581,8 +607,10 @@ mod tests {
                 true,
             )
             .unwrap();
-        fs::write(dir.0.join("Architecture.md"), "# 架构\n").unwrap();
-        storage.map_wiki_target("wiki", "Architecture.md").unwrap();
+        fs::write(dir.0.join("wiki/Architecture.md"), "# 架构\n").unwrap();
+        storage
+            .map_wiki_target("wiki", "wiki/Architecture.md")
+            .unwrap();
 
         let body =
             "今天确定保留本地 Markdown 为权威数据源\n- [ ] 李四 周五前核对接口\n- [ ] 核对附件";
@@ -615,10 +643,10 @@ mod tests {
                 {"text": "补充回归用例", "assignee": null, "due": null, "line": null}
             ],
             "conflicts": [
-                {"topic": "数据源选型", "otherPath": "old.md", "currentText": "以数据库为准", "incomingText": "保留本地 Markdown 为权威数据源"}
+                {"topic": "数据源选型", "otherPath": "wiki/old.md", "currentText": "以数据库为准", "incomingText": "保留本地 Markdown 为权威数据源"}
             ],
             "wikiSuggestions": [
-                {"targetPath": "Architecture.md", "content": "确定保留本地 Markdown 为权威数据源。", "reason": "同步最新数据策略"}
+                {"targetPath": "wiki/Architecture.md", "content": "确定保留本地 Markdown 为权威数据源。", "reason": "同步最新数据策略"}
             ]
         });
         storage

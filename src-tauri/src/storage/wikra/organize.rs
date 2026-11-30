@@ -3,7 +3,6 @@ use serde_json::json;
 use crate::dto::AppError;
 use crate::dto::wikra::*;
 
-use super::documents::in_directory;
 use super::inbox::InboxCompilation;
 use super::markdown::Markdown;
 use super::*;

@@ -118,20 +118,35 @@ impl Storage {
         if key.is_empty() {
             return Err(invalid(STAGE, "回答缺少可保存的标识"));
         }
-        let default_path = format!("wiki/syntheses/answer-{key}.md");
-        let path = target.unwrap_or(&default_path);
+        let loaded = self.loaded_vault();
+        if loaded.status.needs_repair() {
+            return Err(invalid(STAGE, "请先修复目录角色配置"));
+        }
+        if !self.chat_message_allowed(message) {
+            return Err(invalid(STAGE, "这条回答引用了当前不可整理的资料"));
+        }
+        let config = &loaded.config;
+        let default_path;
+        let path = if let Some(path) = target {
+            path
+        } else {
+            let dir = config
+                .resolve_new_page_dir("synthesis")
+                .ok_or_else(|| invalid(STAGE, "请配置新页落点或选择现有知识页"))?;
+            default_path = format!("{dir}/answer-{key}.md");
+            &default_path
+        };
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
         let files = &self.workspace.files;
-        let edit = MarkdownEdit::load(files, path, true, STAGE)?;
-        if !in_directory(&edit.key, "wiki")
-            || in_directory(&edit.key, &self.workspace.capture_dir)
-            || is_capture(&tx, &edit.key)
-        {
+        let edit =
+            MarkdownEdit::load_in(files, path, true, STAGE, config, |zone| zone == Zone::Wiki)?;
+        if config.is_meta_path(&edit.key) || is_capture(&tx, &edit.key) {
             return Err(invalid(STAGE, "请把回答保存到 Wiki 知识页"));
         }
+        ensure_editable(&tx, &edit.key, STAGE)?;
         let marker = format!("<!-- wikra-answer:{key} -->");
         let initial = render_synthesis(&conversation.conversation.title);
         let before = edit.before.as_deref().unwrap_or(&initial);
@@ -139,6 +154,9 @@ impl Storage {
             return Ok(edit.key);
         }
         let parsed = Markdown::parse(before);
+        if parsed.managed_false() {
+            return Err(invalid(STAGE, "这篇知识页已关闭 Wikra 托管"));
+        }
         let mut text = message.content.replace('<', "&lt;");
         let mut references = Vec::new();
         let mut unmatched = Vec::new();

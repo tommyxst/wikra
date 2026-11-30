@@ -4,16 +4,15 @@ use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::storage::wikra::documents::{Catalog, Document, find_excerpt, in_directory};
 use crate::storage::wikra::organize::apply::index_block;
 use crate::storage::{APPLICATION_ID, SCHEMA_VERSION, physical_path};
-use crate::workspace::{
-    DEFAULT_CAPTURE_DIR, DEFAULT_RAW_DIR, WorkspaceFiles, normalize_workspace_subdir,
-};
+use crate::vault_config::{ConfigStatus, VaultConfig, Zone, load_parts, normalize_path};
+use crate::workspace::{DEFAULT_CAPTURE_DIR, WorkspaceFiles};
 
 pub(crate) const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 pub(crate) const TOOL_NAMES: [&str; 3] = ["search", "read_page", "get_evidence"];
@@ -47,10 +46,9 @@ struct Server {
 }
 
 struct Cache {
-    signature: (usize, i64, u128),
-    raw_dir: String,
-    capture_dir: String,
-    db: bool,
+    signature: (Vec<(String, i64, u64)>, Option<Vec<u8>>, bool),
+    status: ConfigStatus,
+    registered_raw: std::collections::HashSet<String>,
     catalog: Catalog,
 }
 
@@ -109,10 +107,10 @@ impl Server {
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({"tools":tools()})),
             "tools/call" => self.call(params).map_err(|error| error.code()),
-            "resources/list" => Ok(json!({"resources":[
-                {"uri":SCHEMA_URI,"name":"Vault schema","mimeType":"text/markdown"},
-                {"uri":INDEX_URI,"name":"Vault index","mimeType":"text/markdown"}
-            ]})),
+            "resources/list" => self
+                .view()
+                .map(|view| view.resources())
+                .map_err(ToolError::code),
             "resources/read" => self.resource(params).map_err(|error| error.code()),
             _ => Err((-32601, "Method not found")),
         };
@@ -123,75 +121,73 @@ impl Server {
     }
 
     fn view(&mut self) -> Result<View<'_>, ToolError> {
-        let mut db = readonly_database(&self.files);
-        let (entries, unreadable) = self
-            .files
-            .markdown_entries()
+        self.files = WorkspaceFiles::open_read_only(self.files.root_path())
             .map_err(|_| ToolError::Unavailable)?;
-        let signature = (
-            entries.len(),
-            entries.iter().map(|e| e.mtime_ns).max().unwrap_or(0),
-            entries.iter().map(|e| e.file_size as u128).sum(),
-        );
-        let (mut raw_dir, mut capture_dir) = dirs(db.as_ref());
-        let reuse = self.cache.as_ref().is_some_and(|cache| {
-            cache.signature == signature
-                && cache.raw_dir == raw_dir
-                && cache.capture_dir == capture_dir
-                && cache.db == db.is_some()
-        });
-        if !reuse {
-            let catalog = match Catalog::load_from(
+        let mut db = readonly_database(&self.files);
+        let path = self.files.config_path();
+        let source = self.files.read_config(&path);
+        loop {
+            let (config, status, _) = load_parts(
                 &self.files,
                 db.as_ref(),
-                &raw_dir,
-                &capture_dir,
-                entries,
-                unreadable,
-            ) {
-                Ok(catalog) => catalog,
-                Err(_) if db.take().is_some() => {
-                    (raw_dir, capture_dir) = dirs(None);
-                    let (entries, unreadable) = self
-                        .files
-                        .markdown_entries()
-                        .map_err(|_| ToolError::Unavailable)?;
-                    Catalog::load_from(
-                        &self.files,
-                        None,
-                        &raw_dir,
-                        &capture_dir,
-                        entries,
-                        unreadable,
-                    )
+                DEFAULT_CAPTURE_DIR,
+                source.as_ref(),
+            );
+            if status.needs_repair() {
+                self.cache = None;
+                return Err(ToolError::Unavailable);
+            }
+            let (conflicts, registered_raw) = database_metadata(db.as_ref(), &self.files, &config);
+            let (mut entries, unreadable) = if status == ConfigStatus::Sidecar {
+                (Vec::new(), 0)
+            } else {
+                self.files
+                    .markdown_entries_filtered(&config)
                     .map_err(|_| ToolError::Unavailable)?
-                }
-                Err(_) => return Err(ToolError::Unavailable),
             };
-            self.cache = Some(Cache {
-                signature,
-                raw_dir,
-                capture_dir,
+            entries.retain(|entry| {
+                matches!(
+                    config.classify(&entry.relative_path),
+                    Zone::Wiki | Zone::Raw
+                ) || config.is_schema_path(&entry.relative_path)
+            });
+            entries.sort_unstable_by(|a, b| a.relative_path.cmp(&b.relative_path));
+            let signature = (
+                entries
+                    .iter()
+                    .map(|e| (e.relative_path.clone(), e.mtime_ns, e.file_size as u64))
+                    .collect(),
+                source.as_ref().ok().cloned().flatten(),
+                db.is_some(),
+            );
+            let reuse = self.cache.as_ref().is_some_and(|cache| {
+                cache.signature == signature
+                    && cache.status == status
+                    && cache.catalog.config == config
+                    && cache.registered_raw == registered_raw
+            });
+            if !reuse {
+                let catalog =
+                    match Catalog::load_from(&self.files, db.as_ref(), config, entries, unreadable)
+                    {
+                        Ok(catalog) => catalog,
+                        Err(_) if db.take().is_some() => continue,
+                        Err(_) => return Err(ToolError::Unavailable),
+                    };
+                self.cache = Some(Cache {
+                    signature,
+                    status,
+                    registered_raw,
+                    catalog,
+                });
+            }
+            return Ok(View {
+                files: &self.files,
+                cache: self.cache.as_ref().expect("catalog populated"),
+                conflicts,
                 db: db.is_some(),
-                catalog,
             });
         }
-        let cache = self.cache.as_ref().expect("catalog populated");
-        let authorized = settings_allow(db.as_ref())
-            .into_iter()
-            .filter(|folder| {
-                in_directory(folder, &cache.raw_dir) || in_directory(folder, &cache.capture_dir)
-            })
-            .collect();
-        let (conflicts, registered_raw) = database_metadata(db.as_ref());
-        Ok(View {
-            files: &self.files,
-            cache,
-            authorized,
-            conflicts,
-            registered_raw,
-            db: db.is_some(),
-        })
     }
 
     fn call(&mut self, params: &Value) -> Result<Value, ToolError> {
@@ -243,19 +239,15 @@ impl Server {
         let view = self.view()?;
         let catalog = &view.cache.catalog;
         let text = match uri {
-            SCHEMA_URI => {
-                let id = catalog
-                    .paths
-                    .get("schema.md")
-                    .or_else(|| catalog.paths.get("wiki/schema.md"))
-                    .ok_or(ToolError::Unavailable)?;
-                let doc = &catalog.docs[*id];
-                if view.is_raw(doc) {
-                    return Err(ToolError::Unavailable);
-                }
-                doc.body.clone()
+            SCHEMA_URI if view.cache.status != ConfigStatus::Sidecar => catalog
+                .schema()
+                .filter(|doc| matches!(doc.zone, Zone::Wiki | Zone::Human))
+                .ok_or(ToolError::Unavailable)?
+                .body
+                .clone(),
+            INDEX_URI if view.cache.status != ConfigStatus::Sidecar => {
+                index_block(catalog, true, |doc| view.visible(doc))
             }
-            INDEX_URI => index_block(catalog, true, |doc| !view.is_raw(doc)),
             _ => return Err(ToolError::Unavailable),
         };
         Ok(json!({"contents":[{"uri":uri,"mimeType":"text/markdown","text":text}]}))
@@ -341,43 +333,12 @@ fn readonly_database(files: &WorkspaceFiles) -> Option<Connection> {
     (application == APPLICATION_ID && version == SCHEMA_VERSION).then_some(conn)
 }
 
-fn setting(conn: Option<&Connection>, key: &str) -> Option<String> {
-    conn?
-        .query_row(
-            "SELECT value FROM workspace_settings WHERE key = ?1",
-            [key],
-            |row| row.get(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-}
-
-pub(crate) fn settings_allow(conn: Option<&Connection>) -> Vec<String> {
-    setting(conn, "mcp_raw_allow")
-        .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|folder| normalize_workspace_subdir(Path::new(&folder)).ok())
-        .collect()
-}
-
-fn dirs(conn: Option<&Connection>) -> (String, String) {
-    let get = |key, fallback: &str| {
-        setting(conn, key)
-            .and_then(|value| normalize_workspace_subdir(Path::new(&value)).ok())
-            .unwrap_or_else(|| fallback.into())
-    };
-    (
-        get("raw_dir", DEFAULT_RAW_DIR),
-        get("capture_dir", DEFAULT_CAPTURE_DIR),
-    )
-}
-
 type ConflictTopics = HashMap<String, Vec<(String, String)>>;
 
 fn database_metadata(
     conn: Option<&Connection>,
+    files: &WorkspaceFiles,
+    config: &VaultConfig,
 ) -> (ConflictTopics, std::collections::HashSet<String>) {
     let mut topics = HashMap::<_, Vec<_>>::new();
     let mut raw = std::collections::HashSet::new();
@@ -387,6 +348,14 @@ fn database_metadata(
                 row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?)))
         {
             for (id, topic, current, incoming) in rows.filter_map(Result::ok) {
+                let visible = |path: &str| {
+                    let path = physical_path(path);
+                    let allows = |key: &str| config.classify(key) == Zone::Wiki || config.allows_raw(key);
+                    allows(path) && files.location_key(path).is_ok_and(|key| allows(&key))
+                };
+                if [&current, &incoming].into_iter().flatten().any(|path| !visible(path)) {
+                    continue;
+                }
                 for path in current.into_iter().chain(incoming) {
                     topics.entry(physical_path(&path).to_lowercase()).or_default().push((id.clone(), topic.clone()));
                 }
@@ -404,46 +373,61 @@ fn database_metadata(
 struct View<'a> {
     files: &'a WorkspaceFiles,
     cache: &'a Cache,
-    authorized: Vec<String>,
     conflicts: ConflictTopics,
-    registered_raw: std::collections::HashSet<String>,
     db: bool,
 }
 
 type ToolResult = Result<(Value, String), ToolError>;
 
 impl View<'_> {
-    fn is_raw(&self, doc: &Document) -> bool {
-        doc.raw || self.registered_raw.contains(&doc.path.to_lowercase())
+    fn resources(&self) -> Value {
+        let mut resources = Vec::new();
+        if self.cache.status != ConfigStatus::Sidecar {
+            if self
+                .cache
+                .catalog
+                .schema()
+                .is_some_and(|doc| matches!(doc.zone, Zone::Wiki | Zone::Human))
+            {
+                resources.push(
+                    json!({"uri":SCHEMA_URI,"name":"Vault schema","mimeType":"text/markdown"}),
+                );
+            }
+            resources
+                .push(json!({"uri":INDEX_URI,"name":"Vault index","mimeType":"text/markdown"}));
+        }
+        json!({"resources":resources})
     }
 
     fn allows_raw(&self, path: &str) -> bool {
-        !path.is_empty()
-            && self
-                .authorized
-                .iter()
-                .any(|folder| in_directory(path, folder))
+        self.cache.catalog.config.allows_raw(path)
     }
 
     fn visible(&self, doc: &Document) -> bool {
-        if self.is_raw(doc) {
+        if doc.raw() {
             self.allows_raw(&doc.path) && !doc.meta()
         } else {
-            !doc.meta()
+            doc.knowledge_page()
         }
     }
 
     fn by_path(&self, path: &str) -> Result<&Document, ToolError> {
-        let key = self
+        if self.cache.status == ConfigStatus::Sidecar {
+            return Err(ToolError::Unavailable);
+        }
+        let config = &self.cache.catalog.config;
+        let path = normalize_path(path).map_err(|_| ToolError::Unavailable)?;
+        let (key, _) = self
             .files
-            .markdown_key(path)
+            .markdown_file_with(&path, config, |zone| matches!(zone, Zone::Wiki | Zone::Raw))
             .map_err(|_| ToolError::Unavailable)?;
         self.cache
             .catalog
             .paths
             .get(&key.to_lowercase())
             .map(|&id| &self.cache.catalog.docs[id])
-            .filter(|doc| self.visible(doc))
+            .filter(|doc| self.visible(doc) && (!doc.raw() || self.allows_raw(&path)))
+            .filter(|_| !config.is_meta_path(&path))
             .ok_or(ToolError::Unavailable)
     }
 
@@ -473,7 +457,7 @@ impl View<'_> {
         let folder = request
             .folder
             .as_deref()
-            .map(|folder| normalize_workspace_subdir(Path::new(folder)))
+            .map(normalize_path)
             .transpose()
             .map_err(|_| ToolError::Params)?;
         let query = request.query.trim().to_lowercase();
@@ -601,7 +585,7 @@ impl View<'_> {
             .filter(|(path, label)| !path.is_empty() && !label.is_empty())
             .ok_or(ToolError::Params)?;
         let doc = self.by_path(path)?;
-        if self.is_raw(doc) {
+        if !doc.knowledge_page() {
             return Err(ToolError::Unavailable);
         }
         let note = doc
