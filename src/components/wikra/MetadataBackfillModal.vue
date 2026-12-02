@@ -304,11 +304,11 @@ function fidelityBadgesFor(page: MetadataBackfillPage): string[] {
 function skippedMeta(sk: MetadataSkippedPage): { label: string; tone: string } {
   switch (sk.reasonKind) {
     case 'unclosed_block':
-      return { label: '保护块未闭合', tone: 'error' }
+      return { label: '保护标记未配对', tone: 'error' }
     case 'managed_false':
-      return { label: '已设为人工托管', tone: 'info' }
+      return { label: '已关闭 AI 自动维护', tone: 'info' }
     case 'complex_yaml':
-      return { label: '复杂 YAML 页头', tone: 'warning' }
+      return { label: '页头格式较复杂', tone: 'warning' }
     default:
       return { label: sk.reasonLabel || '已安全跳过', tone: '' }
   }
@@ -354,9 +354,9 @@ async function handleApply() {
         changeset: result.changeset,
         updatedCount: result.updatedCount,
       }
-      emit('toast', `已补齐 ${result.updatedCount} 篇页头，可在整理历史中按页撤销`)
+      emit('toast', `已补全 ${result.updatedCount} 篇页面属性，随时可在「整理」页一键撤销`)
     } else {
-      emit('toast', '所选页面元信息已是最新，无需写入')
+      emit('toast', '所选页面属性已是最新，无需写入')
     }
 
     emit('scanned', totalRemainingPending.value)
@@ -383,7 +383,7 @@ async function handleRevertApplied() {
     const revertedId = rec.changeset.id
     appliedRecord.value = null
     emit('reverted', revertedId)
-    emit('toast', '已按页撤销本次元信息补齐，页头已还原')
+    emit('toast', '已撤销本次页面属性补全，文件开头已还原')
     await runPreviewScan(false)
   } catch (err) {
     applyError.value = parseAppError(err)
@@ -414,19 +414,19 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
     class="overlay-layer"
     role="dialog"
     aria-modal="true"
-    aria-label="原位元信息体检与补齐"
+    aria-label="批量补全页面属性"
     @click.self="!applying && !reverting && emit('close')"
   >
     <div class="modal-window p05-modal wide">
       <div class="hud-head">
         <div class="row-flex">
-          <strong style="font-size:14px;">原位元信息体检与补齐</strong>
-          <span class="pill accent">仅限有效知识目录普通页</span>
+          <strong style="font-size:14px;">批量补全页面属性（类型与日期）</strong>
+          <span class="pill accent">仅针对知识页文件夹</span>
         </div>
         <button
           type="button"
           class="icon-btn"
-          aria-label="关闭元信息体检"
+          aria-label="关闭属性补全"
           :disabled="applying || reverting"
           @click="emit('close')"
         >
@@ -436,13 +436,13 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 
       <div class="modal-body">
         <div class="notice info">
-          仅检查当前知识目录（
+          仅检查当前知识页文件夹（
           <template v-for="(root, idx) in effectiveRoots" :key="root">
             <template v-if="idx > 0">、</template>
             <code class="mono">{{ root }}/</code>
           </template>
-          <template v-if="effectiveRoots.length === 0">暂无知识目录</template>
-          ）下的普通页面。只补齐具备唯一目录类型映射或合法公历 <code class="mono">YYYY-MM-DD</code> 文件名前缀的字段，不猜测页面类型、不采用文件修改时间。
+          <template v-if="effectiveRoots.length === 0">暂无知识页文件夹</template>
+          ）下的笔记。仅根据专属分类文件夹补全「类型」、根据文件名开头的日期（如 <code class="mono">2026-11-30</code>）补全「创建日期」；拿不准的不乱猜。
         </div>
 
         <ErrorNotice v-if="loadError" :error="loadError" />
@@ -468,7 +468,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
               已完成补齐 · 整理记录 #{{ shortChangesetId(appliedRecord.changeset.id) }}
             </strong>
             <div class="row-flex">
-              <span class="pill success">触发：原位元信息补齐</span>
+              <span class="pill success">批量补全页面属性</span>
               <button
                 type="button"
                 class="btn xs"
@@ -476,17 +476,17 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
                 @click="handleRevertApplied"
               >
                 <UiIcon name="undo" size="sm" />
-                {{ reverting ? '正在撤销…' : '撤销此次补齐' }}
+                {{ reverting ? '正在撤销…' : '撤销此次补全' }}
               </button>
             </div>
           </div>
           <span class="hint">
-            已更新 {{ appliedRecord.updatedCount }} 篇页头，原有注释、编码与插件字段完整保留。
+            已更新 {{ appliedRecord.updatedCount }} 篇页面属性，原有注释、编码与插件字段完整保留。
           </span>
         </div>
 
         <div v-if="loading && !preview" class="hint" style="padding:20px 4px;">
-          正在只读检查知识目录页头元信息…
+          正在扫描知识页缺失的属性…
         </div>
 
         <template v-else-if="preview">
@@ -495,11 +495,11 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
             <span style="color:var(--success);display:inline-flex;">
               <UiIcon name="check" size="lg" />
             </span>
-            <strong style="font-size:15px;">当前知识目录没有可自动补齐的元信息</strong>
+            <strong style="font-size:15px;">当前知识页没有可自动补全的属性</strong>
             <p class="hint" style="max-width:480px;">
-              已检查当前全部知识目录的普通页面。
+              已检查全部知识页。
               <template v-if="preview.manualOnly.length > 0">
-                有 {{ preview.manualOnly.length }} 篇页面缺少页面类型或日期，因无唯一规则映射，需人工按页补充。
+                有 {{ preview.manualOnly.length }} 篇缺少类型或日期，无法从文件夹或文件名自动判断，可按需手动填写。
               </template>
             </p>
             <div class="row-flex" style="margin-top:4px;">
@@ -625,7 +625,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
               <!-- Group 2: Manual-Only Reminder Pages -->
               <template v-if="manualOnlyInScope.length > 0">
                 <div class="hint" style="font-weight:600;margin-top:4px;">
-                  仅提醒缺项（无唯一规则，不自动补写）
+                  以下页面需手动补充（不会自动修改）
                 </div>
                 <div
                   v-for="mp in manualOnlyInScope"
@@ -684,9 +684,9 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
                 <div class="fm-diff-box">
                   <div class="fm-diff-head">
                     <div class="row-between">
-                      <strong style="font-size:13px;">局部页头差异预览：{{ activeCandidate.title }}</strong>
+                      <strong style="font-size:13px;">文件开头属性修改预览：{{ activeCandidate.title }}</strong>
                       <span class="pill">
-                        {{ activeCandidate.hasFrontmatter ? '仅补充页头字段' : '文件开头新建页头' }}
+                        {{ activeCandidate.hasFrontmatter ? '仅补充开头属性' : '文件开头新建属性' }}
                       </span>
                     </div>
                     <span class="mono hint" style="font-size:11px;word-break:break-all;">
@@ -775,7 +775,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
       </div>
 
       <div class="hud-foot">
-        <span class="hint">将作为常规整理记录写入，随时可在整理历史中按页撤销</span>
+        <span class="hint">将记录到「整理」历史，随时可一键撤销</span>
         <div class="row-flex">
           <button
             type="button"

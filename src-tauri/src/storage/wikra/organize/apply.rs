@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::edit_ops::{Action, PreparedOp, render, source_units};
 use super::*;
-use crate::storage::wikra::documents::{Catalog, LinkResolution, file_stem, type_label};
-use crate::storage::wikra::markdown::{insert_block, line_ending};
-use crate::vault_config::same_path;
+use crate::dto::ConflictDto;
+use crate::storage::wikra::documents::{Catalog, Document, LinkResolution, file_stem, type_label};
+use crate::storage::wikra::markdown::{insert_block, line_ending, remove_conflict_marker};
+use crate::vault_config::{normalize_path, same_path};
 
 const CHANGESET_FIELDS: &str =
     "SELECT id, created_at, trigger, model_alias, status, summary, note, parent_id, dropped_claims
@@ -180,7 +181,10 @@ fn save_header(
         .find(|op| op.outcome != "dropped")
         .or_else(|| ops.first());
     let note = if header.dropped_claims > 0 {
-        format!("已跳过 {} 条不符原文的结论", header.dropped_claims)
+        format!(
+            "已自动过滤 {} 条在原文中找不到原话出处的总结",
+            header.dropped_claims
+        )
     } else {
         String::new()
     };
@@ -272,6 +276,34 @@ fn save_page(
         params![id, edit.key, title, edit.before, revision_hash(after.as_bytes())],
     ).map_err(db)?;
     Ok(())
+}
+
+pub(super) fn save_manual_pages(
+    conn: &Connection,
+    trigger: &str,
+    summary: &str,
+    parent: Option<&str>,
+    edits: Vec<(MarkdownEdit, String, String)>,
+) -> Result<(String, String, MarkdownBatch), StorageError> {
+    let (id, time) = database_identity(conn, STAGE)?;
+    let header = Header {
+        id: &id,
+        time: &time,
+        trigger,
+        model: "",
+        summary,
+        dropped_claims: 0,
+        parent,
+        inbox: None,
+        positions: &[],
+    };
+    save_header(conn, &header, &[])?;
+    let mut batch = MarkdownBatch::default();
+    for (edit, title, after) in edits {
+        save_page(conn, &id, &edit, &title, &after)?;
+        batch.push(edit, Some(after));
+    }
+    Ok((id, time, batch))
 }
 
 fn in_write_scope(workspace: &WorkspaceStorage, path: &str) -> bool {
@@ -604,7 +636,361 @@ fn finished_summary(id: &str, ops: &[PreparedOp], remaining: usize) -> CompileSu
     }
 }
 
+fn pending_page_ops(conn: &Connection, id: &str, path: &str) -> Result<Vec<SavedOp>, StorageError> {
+    Ok(saved_ops(conn, id)?
+        .into_iter()
+        .filter(|op| op.dto.target_path == path && op.dto.outcome == "pending_review")
+        .collect())
+}
+
+fn refresh_review_status(conn: &Connection, id: &str) -> Result<(), StorageError> {
+    conn.execute(
+        "UPDATE wikra_changesets SET status = CASE WHEN EXISTS(
+            SELECT 1 FROM wikra_changeset_ops WHERE changeset_id = ?1 AND outcome = 'pending_review'
+         ) THEN 'partial' ELSE 'applied' END WHERE id = ?1",
+        [id],
+    )
+    .map_err(db)?;
+    Ok(())
+}
+
+fn apply_pending_review(
+    conn: &Connection,
+    workspace: &WorkspaceStorage,
+    catalog: &Catalog,
+    parent: &ChangesetItemDto,
+    pending: &[SavedOp],
+    trigger: &str,
+    summary: &str,
+) -> Result<(String, MarkdownBatch), StorageError> {
+    let first = &pending[0];
+    let path = &first.dto.target_path;
+    if !can_edit(conn, workspace, path) {
+        return Err(conflict(STAGE, "目标页已超出可整理范围"));
+    }
+    let current = read_page(&workspace.files, path)
+        .map_err(|_| conflict(STAGE, "页面无法读取，请检查磁盘版本"))?;
+    if page_hash(current.as_deref()) != first.base_hash
+        || pending.iter().any(|op| op.base_hash != first.base_hash)
+    {
+        return Err(conflict(
+            STAGE,
+            "这篇笔记已在外部被修改，请打开笔记手动合并",
+        ));
+    }
+    let mut sources = HashMap::new();
+    let mut ops = Vec::new();
+    for op in pending {
+        let action: Action =
+            serde_json::from_str(&op.payload).map_err(|_| invalid(STAGE, "待审记录无法读取"))?;
+        match &action {
+            Action::Link { path: target, .. }
+                if !catalog.paths.contains_key(&target.to_lowercase()) =>
+            {
+                return Err(conflict(STAGE, "请先采纳链接指向的新页"));
+            }
+            Action::Alias { value }
+                if catalog
+                    .named(value)
+                    .iter()
+                    .any(|&i| catalog.docs[i].path != *path) =>
+            {
+                return Err(conflict(STAGE, "别名已由其他页面使用，请手工合并"));
+            }
+            Action::Create { .. } if new_title_taken(catalog, &op.dto.target_title, path) => {
+                return Err(conflict(STAGE, "已有同名知识页，请手工合并"));
+            }
+            _ => (),
+        }
+        for claim in action.claims() {
+            if !workspace.allows_model_source_with_records(conn, &claim.locator) {
+                return Err(conflict(
+                    STAGE,
+                    "修改建议引用的原文所在文件夹未开启读取权限",
+                ));
+            }
+            let source = sources.entry(claim.locator.clone()).or_insert_with(|| {
+                read_source_bytes(&workspace.files, &claim.locator)
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .unwrap_or_default()
+            });
+            if !source.contains(&claim.quote) {
+                return Err(conflict(
+                    STAGE,
+                    "修改建议引用的原话在原文中已找不到，无法写入",
+                ));
+            }
+        }
+        ops.push(PreparedOp::new(
+            path.clone(),
+            op.dto.target_title.clone(),
+            op.base_hash.clone(),
+            action,
+        ));
+    }
+    if let Some(current) = current.as_deref() {
+        for id in Markdown::parse(current)
+            .conflicts()
+            .into_iter()
+            .filter(|id| {
+                pending
+                    .iter()
+                    .any(|op| op.dto.conflict_id.as_ref() == Some(id))
+            })
+        {
+            ops.push(PreparedOp::new(
+                path.clone(),
+                first.dto.target_title.clone(),
+                first.base_hash.clone(),
+                Action::FixMarker { id },
+            ));
+        }
+    }
+    let (child, time) = database_identity(conn, STAGE)?;
+    let inbox: Option<String> = conn
+        .query_row(
+            "SELECT inbox_id FROM wikra_changesets WHERE id = ?1",
+            [&parent.id],
+            |row| row.get(0),
+        )
+        .map_err(db)?;
+    let header = Header {
+        id: &child,
+        time: &time,
+        trigger,
+        model: &parent.model_alias,
+        summary,
+        dropped_claims: 0,
+        parent: Some(&parent.id),
+        inbox: inbox.as_deref(),
+        positions: &[],
+    };
+    save_header(conn, &header, &ops)?;
+    save_ops(conn, &child, &ops, Some(catalog))?;
+    let batch = prepare_writes(conn, workspace, catalog, &header, &ops, true)?;
+    conn.execute(
+        "UPDATE wikra_changeset_ops SET outcome = 'applied', child_changeset_id = ?3
+         WHERE changeset_id = ?1 AND page_path = ?2 AND outcome = 'pending_review'",
+        params![parent.id, path, child],
+    )
+    .map_err(db)?;
+    Ok((time, batch))
+}
+
+fn catalog_document<'a>(catalog: &'a Catalog, path: &str) -> Option<&'a Document> {
+    let path = normalize_path(physical_path(path)).ok()?;
+    catalog
+        .paths
+        .get(&path.to_lowercase())
+        .map(|&i| &catalog.docs[i])
+}
+
+fn conflict_section(
+    item: &ConflictDto,
+    status: &str,
+    note: Option<&str>,
+    catalog: &Catalog,
+) -> String {
+    let incoming = inline_text(&item.incoming_text, usize::MAX);
+    if status == "keep_both" {
+        let current = inline_text(&item.current_text, usize::MAX);
+        let conditions = inline_text(note.unwrap_or_default(), usize::MAX);
+        return format!(
+            "## 适用范围说明\n\n- 适用条件：{conditions}\n- 现有说法：{current}\n- 新说法：{incoming}"
+        );
+    }
+    let mut section = format!("## 分歧确认更新\n\n- 采用的新说法：{incoming}");
+    if let Some(source) = item
+        .incoming_path
+        .as_deref()
+        .and_then(|path| catalog_document(catalog, path))
+    {
+        section.push_str(&format!(
+            "\n- 来源：{}",
+            citation_reference(&source.path, &source.title)
+        ));
+    }
+    if let Some(note) = note {
+        section.push_str(&format!("\n- 备注：{}", inline_text(note, usize::MAX)));
+    }
+    section
+}
+
+fn edit_conflict_page(
+    workspace: &WorkspaceStorage,
+    catalog: &Catalog,
+    doc: &Document,
+    id: &str,
+    section: Option<&str>,
+) -> Result<Option<(MarkdownEdit, String, String)>, StorageError> {
+    let edit = MarkdownEdit::load_in(
+        &workspace.files,
+        &doc.path,
+        false,
+        STAGE,
+        &catalog.config,
+        |zone| zone == Zone::Wiki,
+    )?;
+    if !same_path(&edit.key, &doc.path) || edit.before.as_deref() != Some(doc.body.as_str()) {
+        return Err(conflict(
+            STAGE,
+            "这篇笔记已在外部被修改，请打开笔记手动合并",
+        ));
+    }
+    let mut after = remove_conflict_marker(&doc.body, id)
+        .ok_or_else(|| conflict(STAGE, "无法清理页头的分歧标记，请打开笔记手动合并"))?;
+    if let Some(section) = section
+        && !after.contains(&section.replace('\n', line_ending(&after)))
+    {
+        after = Markdown::parse(&after)
+            .append_section(&after, section)
+            .ok_or_else(|| {
+                conflict(
+                    STAGE,
+                    "页面里有未闭合的代码块、注释或保护标记，AI 暂无法自动修改",
+                )
+            })?;
+    }
+    Ok((after != doc.body).then(|| (edit, doc.title.clone(), after)))
+}
+
 impl Storage {
+    pub(crate) fn apply_conflict_resolution(
+        &mut self,
+        item: &ConflictDto,
+        status: &str,
+        note: Option<&str>,
+        wiki_target: Option<&str>,
+    ) -> Result<(), StorageError> {
+        if !self.vault_policy_current() {
+            return Err(conflict(
+                STAGE,
+                "文件夹设置已变化，请重新打开工作区后再处理分歧",
+            ));
+        }
+        let catalog = Catalog::load(self)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let pending = {
+            let mut query = tx.prepare(
+                "SELECT DISTINCT changeset_id, page_path FROM wikra_changeset_ops
+                 WHERE conflict_id = ?1 AND outcome = 'pending_review' ORDER BY changeset_id, page_path",
+            ).map_err(db)?;
+            query
+                .query_map([&item.id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(db)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db)?
+        };
+        let writable = |path: &str| {
+            catalog_document(&catalog, path).filter(|doc| {
+                doc.knowledge_page()
+                    && !doc.parsed.managed_false()
+                    && can_edit(&tx, &self.workspace, &doc.path)
+            })
+        };
+        let mut batch = MarkdownBatch::default();
+        let mut book = None;
+        let mut manual_id = None;
+        let summary = format!("确认「{}」的分歧", item.topic);
+        if status == "accept_incoming" && !pending.is_empty() {
+            for (id, path) in &pending {
+                if writable(path).is_some() {
+                    let parent = load_changeset(&tx, id)?;
+                    let ops = pending_page_ops(&tx, id, path)?;
+                    let (time, writes) = apply_pending_review(
+                        &tx,
+                        &self.workspace,
+                        &catalog,
+                        &parent,
+                        &ops,
+                        "分歧确认",
+                        &summary,
+                    )
+                    .map_err(|mut err| {
+                        if err.code == "VERSION_CONFLICT" && !err.safe_message.contains("手动合并")
+                        {
+                            err.safe_message.push_str("。请打开笔记手动合并");
+                        }
+                        err
+                    })?;
+                    batch.0.extend(writes.0);
+                    book = Some(time);
+                    close_conflicts(&tx, id, ReviewDecision::Apply)?;
+                }
+            }
+        } else {
+            let section = (status != "keep_current"
+                && (item.status != status
+                    || item.resolution_note.as_deref() != note
+                    || !pending.is_empty()))
+            .then(|| conflict_section(item, status, note, &catalog));
+            let mut pending_section = section.as_deref();
+            let mut seen = HashSet::new();
+            let mut edits = Vec::new();
+            for doc in pending
+                .iter()
+                .map(|(_, path)| path.as_str())
+                .chain(wiki_target.map(str::trim).filter(|path| !path.is_empty()))
+                .chain(item.current_path.as_deref())
+                .filter_map(writable)
+                .filter(|doc| seen.insert(doc.path.as_str()))
+            {
+                if pending_section.is_none() && !doc.parsed.conflicts().contains(&item.id) {
+                    continue;
+                }
+                if let Some(edit) =
+                    edit_conflict_page(&self.workspace, &catalog, doc, &item.id, pending_section)?
+                {
+                    edits.push(edit);
+                }
+                pending_section = None;
+            }
+            if !edits.is_empty() {
+                let parent = pending
+                    .first()
+                    .filter(|(id, _)| pending.iter().all(|(other, _)| id == other))
+                    .map(|(id, _)| id.as_str());
+                let (id, time, writes) =
+                    save_manual_pages(&tx, "分歧确认", &summary, parent, edits)?;
+                manual_id = Some(id);
+                batch = writes;
+                book = Some(time);
+            }
+        }
+        let outcome = if status == "keep_both" {
+            "applied"
+        } else {
+            "discarded"
+        };
+        tx.execute(
+            "UPDATE wikra_changeset_ops SET outcome = ?2, child_changeset_id = ?3
+             WHERE conflict_id = ?1 AND outcome = 'pending_review'",
+            params![item.id, outcome, manual_id],
+        )
+        .map_err(db)?;
+        for (id, _) in &pending {
+            refresh_review_status(&tx, id)?;
+        }
+        tx.execute(
+            "UPDATE conflicts SET status = ?2, resolution_note = ?3,
+                resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE id = ?1 AND (status <> ?2 OR resolution_note IS NOT ?3 OR resolved_at IS NULL)",
+            params![item.id, status, note],
+        )
+        .map_err(db)?;
+        batch.commit(tx, STAGE)?;
+        if let Some(time) = book {
+            self.bookkeep(&time, "分歧确认", &summary);
+        }
+        Ok(())
+    }
+
     pub(crate) fn apply_inbox_compilation(
         &mut self,
         item: &InboxCompilation,
@@ -624,6 +1010,15 @@ impl Storage {
         output: CompilationOutput,
     ) -> Result<(ChangesetItemDto, CompileSummaryDto), StorageError> {
         self.apply_compilation(Compilation::Buffer(batch), model_alias, output)
+    }
+
+    pub(crate) fn apply_raw_compilation(
+        &mut self,
+        source: &Source,
+        model_alias: &str,
+        output: CompilationOutput,
+    ) -> Result<(ChangesetItemDto, CompileSummaryDto), StorageError> {
+        self.apply_compilation(Compilation::Raw(source), model_alias, output)
     }
 
     fn apply_compilation(
@@ -662,11 +1057,39 @@ impl Storage {
             || disk.config != loaded.config
             || loaded.config != output.context.catalog.config
         {
-            return Err(conflict(STAGE, "整理期间目录角色已变更，请重新整理"));
+            return Err(conflict(STAGE, "整理期间文件夹设置已变化，请重新整理"));
         }
         match compilation {
             Compilation::Inbox(item) => item.verify(&tx, files, output.context.source_count)?,
             Compilation::Buffer(batch) => batch.verify(&tx, files, output.context.source_count)?,
+            Compilation::Raw(source) => {
+                if !self
+                    .workspace
+                    .allows_model_source_with_records(&tx, &source.path)
+                {
+                    return Err(conflict(
+                        STAGE,
+                        "原文所在文件夹已关闭读取权限，请重新检查设置",
+                    ));
+                }
+                let bytes = read_source_bytes(files, &source.path)
+                    .map_err(|err| source_error(STAGE, err))?;
+                let body = std::str::from_utf8(&bytes)
+                    .map_err(|err| source_error(STAGE, io::Error::other(err)))?;
+                let text = &body[Markdown::parse(body).content_start..];
+                if !text.split_whitespace().eq(source.text.split_whitespace())
+                    || output
+                        .ops
+                        .iter()
+                        .filter_map(|op| op.action.as_ref())
+                        .flat_map(Action::claims)
+                        .any(|claim| {
+                            super::super::markdown::match_quote(text, &claim.quote).is_none()
+                        })
+                {
+                    return Err(conflict(STAGE, "原文在整理期间已被修改，请重新整理"));
+                }
+            }
         }
         let catalog = &output.context.catalog;
         let mut ops = output.ops.clone();
@@ -699,6 +1122,7 @@ impl Storage {
                 item.positions.len(),
             ),
             Compilation::Buffer(batch) => ("随手记合批整理", None, Vec::new(), batch.sources.len()),
+            Compilation::Raw(_) => ("手动重新整理", None, Vec::new(), 1),
         };
         let header = Header {
             id: &id,
@@ -719,7 +1143,7 @@ impl Storage {
                 set_compiled(&tx, &item.id, &positions, true)?;
                 tx.execute("UPDATE inbox_items SET state = 'compiled' WHERE id = ?1 AND state <> 'archived'", [&item.id]).map_err(db)?;
             }
-            Compilation::Inbox(_) => (),
+            Compilation::Inbox(_) | Compilation::Raw(_) => (),
             Compilation::Buffer(source) => source.finish(&tx, &covered)?,
         }
         batch.commit(tx, STAGE)?;
@@ -845,16 +1269,19 @@ impl Storage {
         path: &str,
         decision: ReviewDecision,
     ) -> Result<ChangesetItemDto, StorageError> {
+        if !self.vault_policy_current() {
+            return Err(conflict(
+                STAGE,
+                "文件夹设置已变化，请重新打开工作区后再处理修改建议",
+            ));
+        }
         let catalog = Catalog::load(self)?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
         let parent = load_changeset(&tx, id)?;
-        let pending: Vec<_> = saved_ops(&tx, id)?
-            .into_iter()
-            .filter(|op| op.dto.target_path == path && op.dto.outcome == "pending_review")
-            .collect();
+        let pending = pending_page_ops(&tx, id, path)?;
         if pending.is_empty() {
             return Err(invalid(STAGE, "这篇页面当前没有待审改动"));
         }
@@ -865,104 +1292,21 @@ impl Storage {
                 MarkdownBatch::default()
             }
             ReviewDecision::Apply => {
-                if !can_edit(&tx, &self.workspace, path) {
-                    return Err(conflict(STAGE, "目标页已超出可整理范围"));
-                }
-                let first = &pending[0];
-                let current = read_page(&self.workspace.files, path)
-                    .map_err(|_| conflict(STAGE, "页面无法读取，请检查磁盘版本"))?;
-                if page_hash(current.as_deref()) != first.base_hash
-                    || pending.iter().any(|op| op.base_hash != first.base_hash)
-                {
-                    return Err(conflict(STAGE, "页面已有外部改动，请还原基线或手工合并"));
-                }
-                let mut sources = HashMap::new();
-                let ops = pending
-                    .iter()
-                    .map(|op| {
-                        let action: Action = serde_json::from_str(&op.payload)
-                            .map_err(|_| invalid(STAGE, "待审记录无法读取"))?;
-                        match &action {
-                            Action::Link { path: target, .. }
-                                if !catalog.paths.contains_key(&target.to_lowercase()) =>
-                            {
-                                return Err(conflict(STAGE, "请先采纳链接指向的新页"));
-                            }
-                            Action::Alias { value }
-                                if catalog
-                                    .named(value)
-                                    .iter()
-                                    .any(|&i| catalog.docs[i].path != path) =>
-                            {
-                                return Err(conflict(STAGE, "别名已由其他页面使用，请手工合并"));
-                            }
-                            Action::Create { .. }
-                                if new_title_taken(&catalog, &op.dto.target_title, path) =>
-                            {
-                                return Err(conflict(STAGE, "已有同名知识页，请手工合并"));
-                            }
-                            _ => (),
-                        }
-                        for claim in action.claims() {
-                            if !self.workspace.allows_model_source(&claim.locator) {
-                                return Err(conflict(STAGE, "待审改动的原文已超出整理范围"));
-                            }
-                            if !sources.contains_key(&claim.locator) {
-                                let source =
-                                    read_source_bytes(&self.workspace.files, &claim.locator)
-                                        .ok()
-                                        .and_then(|bytes| String::from_utf8(bytes).ok())
-                                        .unwrap_or_default();
-                                sources.insert(claim.locator.clone(), source);
-                            }
-                            if !sources[&claim.locator].contains(&claim.quote) {
-                                return Err(conflict(STAGE, "待审改动的短引已无法在原文核验"));
-                            }
-                        }
-                        Ok(PreparedOp::new(
-                            path.to_owned(),
-                            op.dto.target_title.clone(),
-                            op.base_hash.clone(),
-                            action,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, StorageError>>()?;
-                let (child, time) = database_identity(&tx, STAGE)?;
-                let inbox: Option<String> = tx
-                    .query_row(
-                        "SELECT inbox_id FROM wikra_changesets WHERE id = ?1",
-                        [id],
-                        |row| row.get(0),
-                    )
-                    .map_err(db)?;
-                let header = Header {
-                    id: &child,
-                    time: &time,
-                    trigger: "采纳待审改动",
-                    model: &parent.model_alias,
-                    summary: &parent.summary,
-                    dropped_claims: 0,
-                    parent: Some(id),
-                    inbox: inbox.as_deref(),
-                    positions: &[],
-                };
-                save_header(&tx, &header, &ops)?;
-                save_ops(&tx, &child, &ops, Some(&catalog))?;
-                let batch = prepare_writes(&tx, &self.workspace, &catalog, &header, &ops, true)?;
-                tx.execute(
-                    "UPDATE wikra_changeset_ops SET outcome = 'applied', child_changeset_id = ?3
-                    WHERE changeset_id = ?1 AND page_path = ?2 AND outcome = 'pending_review'",
-                    params![id, path, child],
-                )
-                .map_err(db)?;
+                let (time, batch) = apply_pending_review(
+                    &tx,
+                    &self.workspace,
+                    &catalog,
+                    &parent,
+                    &pending,
+                    "确认修改建议",
+                    &parent.summary,
+                )?;
                 book = Some((time, parent.summary));
                 batch
             }
         };
-        close_conflicts(&tx, id)?;
-        tx.execute("UPDATE wikra_changesets SET status = CASE WHEN EXISTS(
-                        SELECT 1 FROM wikra_changeset_ops WHERE changeset_id = ?1 AND outcome = 'pending_review'
-                    ) THEN 'partial' ELSE 'applied' END WHERE id = ?1", [id]).map_err(db)?;
+        close_conflicts(&tx, id, decision)?;
+        refresh_review_status(&tx, id)?;
         batch.commit(tx, STAGE)?;
         if let Some((time, summary)) = book {
             self.bookkeep(&time, "review", &summary);
@@ -990,7 +1334,7 @@ impl Storage {
         }
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM wikra_changesets WHERE parent_id = ?1 AND status <> 'reverted')",
             [id], |row| row.get::<_, bool>(0)).map_err(db)? {
-            return Err(conflict(STAGE, "请先撤销这次整理下已采纳的子批次"));
+            return Err(conflict(STAGE, "这次整理中有后来单独确认写入的修改，请先撤销那条后续记录"));
         }
         let mut batch = MarkdownBatch::default();
         for saved in saved_pages(&tx, id)? {
@@ -1022,7 +1366,7 @@ impl Storage {
             .map_err(db)?;
         }
         tx.execute("UPDATE wikra_changeset_ops SET outcome = 'discarded' WHERE changeset_id = ?1 AND outcome = 'pending_review'", [id]).map_err(db)?;
-        close_conflicts(&tx, id)?;
+        close_conflicts(&tx, id, ReviewDecision::Discard)?;
         let all = kept_modified.is_empty();
         tx.execute(
             "UPDATE wikra_changesets SET status = ?2 WHERE id = ?1",
@@ -1076,7 +1420,7 @@ impl Storage {
         let header = Header {
             id: &id,
             time: &time,
-            trigger: "结构体检",
+            trigger: "链接与格式修复",
             model: "",
             summary: "修复知识页结构问题",
             dropped_claims: 0,
@@ -1103,7 +1447,7 @@ impl Storage {
         let header = Header {
             id: &id,
             time: &time,
-            trigger: "原位元信息补齐",
+            trigger: "批量补全页面属性",
             model: "",
             summary: "原位补齐知识页元信息",
             dropped_claims: 0,
@@ -1181,13 +1525,21 @@ fn replay_page(
     body
 }
 
-fn close_conflicts(conn: &Connection, id: &str) -> Result<(), StorageError> {
+fn close_conflicts(
+    conn: &Connection,
+    id: &str,
+    decision: ReviewDecision,
+) -> Result<(), StorageError> {
+    let (status, note) = match decision {
+        ReviewDecision::Apply => ("accept_incoming", "已在修改建议中确认写入"),
+        ReviewDecision::Discard => ("keep_current", "已放弃修改建议，保留原内容"),
+    };
     conn.execute(
-        "UPDATE conflicts SET status = 'keep_both', resolution_note = '关联待审改动已处理',
+        "UPDATE conflicts SET status = ?2, resolution_note = ?3,
             resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
          WHERE status = 'open' AND id IN (SELECT conflict_id FROM wikra_changeset_ops WHERE changeset_id = ?1)
             AND NOT EXISTS (SELECT 1 FROM wikra_changeset_ops WHERE conflict_id = conflicts.id AND outcome = 'pending_review')",
-        [id],
+        params![id, status, note],
     ).map_err(db)?;
     Ok(())
 }
@@ -1337,7 +1689,7 @@ impl Storage {
         Ok(true)
     }
 
-    fn bookkeep(&self, time: &str, action: &str, summary: &str) {
+    pub(super) fn bookkeep(&self, time: &str, action: &str, summary: &str) {
         if Catalog::load(self)
             .and_then(|catalog| self.rebuild_wikra_index(&catalog))
             .is_err()
@@ -1402,7 +1754,193 @@ impl Storage {
 mod tests {
     use super::*;
     use crate::storage::tests::TestDir;
+    use crate::storage::wikra::organize::edit_ops::{Claim, Section};
     use crate::storage::wikra::tests::standard_vault;
+
+    const REVIEW_SOURCE: &str = "raw/clips/review.md";
+
+    fn pending_conflict(storage: &mut Storage, path: &str) -> (String, ConflictDto, String) {
+        storage.create_markdown_document(path, "# 策略").unwrap();
+        storage
+            .create_markdown_document(REVIEW_SOURCE, "# 新材料\n\n使用新策略。")
+            .unwrap();
+        let item = storage
+            .create_conflict(
+                "策略分歧",
+                None,
+                Some(path),
+                "继续旧策略",
+                None,
+                Some(REVIEW_SOURCE),
+                "使用新策略。",
+            )
+            .unwrap();
+        let original = format!(
+            "---\r\nwikra_pending_conflicts: [{}, other] # 保留注释\r\n---\r\n\r\n# 策略\r\n\r\n<!-- wikra-protect:start -->\r\n人工文字\r\n<!-- wikra-protect:end -->\r\n",
+            item.id,
+        );
+        let files = storage.workspace_files();
+        fs::write(files.root_path().join(path), &original).unwrap();
+        let mut op = PreparedOp::new(
+            path.into(),
+            "策略".into(),
+            page_hash(Some(&original)),
+            Action::Append {
+                section: Section {
+                    heading: "修改建议".into(),
+                    claims: vec![Claim {
+                        text: "自动整理的新说法".into(),
+                        locator: REVIEW_SOURCE.into(),
+                        title: "新材料".into(),
+                        quote: "使用新策略。".into(),
+                    }],
+                },
+            },
+        );
+        op.review("等待读者确认");
+        let conn = &storage.connection;
+        let (id, time) = database_identity(conn, STAGE).unwrap();
+        let header = Header {
+            id: &id,
+            time: &time,
+            trigger: "收件箱整理",
+            model: "fixture",
+            summary: "待审测试",
+            dropped_claims: 0,
+            parent: None,
+            inbox: None,
+            positions: &[],
+        };
+        save_header(conn, &header, std::slice::from_ref(&op)).unwrap();
+        save_ops(conn, &id, &[op], None).unwrap();
+        conn.execute(
+            "UPDATE wikra_changeset_ops SET conflict_id = ?2 WHERE changeset_id = ?1",
+            params![id, item.id],
+        )
+        .unwrap();
+        (id, item, original)
+    }
+
+    #[test]
+    fn conflict_choices_resolve_pending_work_and_restore_the_exact_page_on_undo() {
+        let path = "wiki/concepts/策略.md";
+        for status in ["keep_current", "accept_incoming", "keep_both"] {
+            let dir = TestDir::new();
+            let mut storage = standard_vault(&dir);
+            let (parent, item, original) = pending_conflict(&mut storage, path);
+            let file = dir.0.join(path);
+            if status == "accept_incoming" {
+                fs::write(&file, format!("{original}\r\n用户的外部修改")).unwrap();
+                let err = storage
+                    .resolve_conflict(&item.id, status, None, None)
+                    .err()
+                    .unwrap();
+                assert_eq!(err.code, "VERSION_CONFLICT");
+                assert!(err.safe_message.contains("手动合并"));
+                fs::write(&file, &original).unwrap();
+                fs::write(dir.0.join(REVIEW_SOURCE), "引文已移除").unwrap();
+                let err = storage
+                    .resolve_conflict(&item.id, status, None, None)
+                    .err()
+                    .unwrap();
+                assert!(err.safe_message.contains("原文中已找不到"));
+                assert_eq!(storage.list_conflicts().unwrap()[0].status, "open");
+                assert_eq!(
+                    load_changeset(&storage.connection, &parent).unwrap().status,
+                    "partial"
+                );
+                assert_eq!(fs::read_to_string(&file).unwrap(), original);
+                fs::write(dir.0.join(REVIEW_SOURCE), "使用新策略。").unwrap();
+            }
+            let result = storage
+                .resolve_conflict(&item.id, status, Some("过渡期用旧策略"), None)
+                .unwrap();
+            assert_eq!(result.status, status);
+            let body = fs::read_to_string(&file).unwrap();
+            assert_eq!(Markdown::parse(&body).conflicts(), ["other"]);
+            assert!(
+                body.contains("# 保留注释")
+                    && body.contains("人工文字\r\n<!-- wikra-protect:end -->")
+            );
+            match status {
+                "keep_current" => assert_eq!(
+                    body.split_once("---\r\n\r\n").unwrap().1,
+                    original.split_once("---\r\n\r\n").unwrap().1
+                ),
+                "accept_incoming" => assert!(body.contains("自动整理的新说法")),
+                _ => {
+                    assert!(body.contains("## 适用范围说明") && body.contains("过渡期用旧策略"));
+                    assert!(body.contains("继续旧策略") && body.contains("使用新策略。"));
+                }
+            }
+            let parent = load_changeset(&storage.connection, &parent).unwrap();
+            assert_eq!(parent.status, "applied");
+            assert_eq!(
+                parent.ops[0].outcome,
+                if status == "keep_current" {
+                    "discarded"
+                } else {
+                    "applied"
+                }
+            );
+            let changeset = storage
+                .list_organize_overview()
+                .unwrap()
+                .changesets
+                .remove(0);
+            assert_eq!(changeset.trigger, "分歧确认");
+            assert_eq!(changeset.page_paths, [path]);
+            assert!(storage.list_wiki_suggestions().unwrap().is_empty());
+            assert!(
+                fs::read_to_string(dir.0.join("wiki/log.md"))
+                    .unwrap()
+                    .contains("策略分歧")
+            );
+            assert_eq!(
+                storage.revert_changeset(&changeset.id).unwrap().restored,
+                [path]
+            );
+            assert_eq!(fs::read_to_string(file).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn discarding_a_review_closes_the_conflict_and_readonly_targets_stay_untouched() {
+        let dir = TestDir::new();
+        let mut storage = standard_vault(&dir);
+        let (parent, item, _) = pending_conflict(&mut storage, "wiki/concepts/策略.md");
+        storage
+            .decide_review(&parent, "wiki/concepts/策略.md", ReviewDecision::Discard)
+            .unwrap();
+        let result = storage
+            .list_conflicts()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == item.id)
+            .unwrap();
+        assert_eq!(result.status, "keep_current");
+        assert_eq!(
+            result.resolution_note.as_deref(),
+            Some("已放弃修改建议，保留原内容")
+        );
+
+        let dir = TestDir::new();
+        let mut storage = standard_vault(&dir);
+        let path = "private/策略.md";
+        let (parent, item, original) = pending_conflict(&mut storage, path);
+        assert_eq!(
+            storage
+                .resolve_conflict(&item.id, "accept_incoming", None, None)
+                .unwrap()
+                .status,
+            "accept_incoming"
+        );
+        assert_eq!(fs::read_to_string(dir.0.join(path)).unwrap(), original);
+        let changesets = storage.list_organize_overview().unwrap().changesets;
+        assert_eq!(changesets.len(), 1);
+        assert_eq!(changesets[0].id, parent);
+        assert_eq!(changesets[0].ops[0].outcome, "discarded");
+    }
 
     #[test]
     fn markdown_batch_rolls_back_files_and_index_in_reverse_on_a_late_conflict() {

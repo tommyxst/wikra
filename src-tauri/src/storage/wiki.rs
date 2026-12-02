@@ -1498,10 +1498,8 @@ mod tests {
                     &body,
                 )
                 .unwrap();
-            storage
-                .enqueue_capture_jobs(&saved.record_id, true, None)
-                .unwrap();
-            let job = storage.next_background_job(None).unwrap().unwrap();
+            storage.enqueue_organize_job(&saved.record_id).unwrap();
+            let job = storage.next_legacy_organize_job().unwrap().unwrap();
             let input = storage.prepare_organize_job(&job).unwrap();
             storage
                 .complete_organize_job(

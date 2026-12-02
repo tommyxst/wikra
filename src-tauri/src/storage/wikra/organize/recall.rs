@@ -1,5 +1,10 @@
 use serde::Deserialize;
 
+use crate::dto::CitationDto;
+use crate::vault_config::{normalize_path, same_path};
+
+use super::super::documents::{Catalog, Document, file_stem, parent_dir};
+use super::super::markdown::heading;
 use super::*;
 
 pub(crate) fn local_teachback(
@@ -30,7 +35,7 @@ pub(crate) fn local_teachback(
         (1, Some(_)) => format!("核对「{topic}」的前提。你的复述里是否说明了为什么这样做？"),
         (2, _) => match citation {
             Some(source) => format!(
-                "对照原文短引「{}」，找出支撑结论的条件。",
+                "对照原文引文「{}」，找出支撑结论的条件。",
                 tidy(&source.quote, 160)
             ),
             None => format!("可以回看「{topic}」，用文中提到的一条前提检验你的例子。"),
@@ -102,6 +107,7 @@ impl Storage {
         conversation_id: &str,
         message_id: &str,
         target: Option<&str>,
+        title: Option<&str>,
     ) -> Result<String, StorageError> {
         let conversation = self.get_conversation(conversation_id)?;
         let message = conversation
@@ -118,49 +124,108 @@ impl Storage {
         if key.is_empty() {
             return Err(invalid(STAGE, "回答缺少可保存的标识"));
         }
-        let loaded = self.loaded_vault();
-        if loaded.status.needs_repair() {
-            return Err(invalid(STAGE, "请先修复目录角色配置"));
+        let catalog = Catalog::load(self)?;
+        if !self.vault_policy_current() {
+            return Err(invalid(STAGE, "文件夹设置已变化，请重新打开工作区后再试"));
         }
         if !self.chat_message_allowed(message) {
             return Err(invalid(STAGE, "这条回答引用了当前不可整理的资料"));
         }
-        let config = &loaded.config;
-        let default_path;
-        let path = if let Some(path) = target {
-            path
+        let config = &catalog.config;
+        let marker = format!("<!-- wikra-answer:{key} -->");
+        let title = title
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or(conversation.conversation.title.trim());
+        let files = &self.workspace.files;
+        let load_edit = |path: &str| {
+            MarkdownEdit::load_in(files, path, true, STAGE, config, |zone| zone == Zone::Wiki)
+        };
+        let contains_marker = |body: &str| body.lines().any(|line| line.trim() == marker);
+        let edit = if let Some(path) = target {
+            load_edit(path)?
         } else {
             let dir = config
                 .resolve_new_page_dir("synthesis")
-                .ok_or_else(|| invalid(STAGE, "请配置新页落点或选择现有知识页"))?;
-            default_path = format!("{dir}/answer-{key}.md");
-            &default_path
+                .ok_or_else(|| invalid(STAGE, "请设置新知识页的存放位置，或选择已有知识页"))?;
+            if let Some(prior) = catalog.docs.iter().find(|doc| {
+                doc.knowledge_page()
+                    && same_path(parent_dir(&doc.path), dir)
+                    && contains_marker(&doc.body)
+            }) {
+                return Ok(prior.path.clone());
+            }
+            let base = edit_ops::safe_title(title);
+            let base = if base.is_empty() {
+                "问答记录"
+            } else {
+                &base
+            };
+            let mut path = format!("{dir}/{base}.md");
+            let mut suffix = 2;
+            loop {
+                if !config.is_meta_path(&path) && !catalog.paths.contains_key(&path.to_lowercase())
+                {
+                    let edit = load_edit(&path)?;
+                    if edit.before.as_deref().is_none_or(contains_marker) {
+                        break edit;
+                    }
+                }
+                path = format!("{dir}/{base}-{suffix}.md");
+                suffix += 1;
+            }
         };
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db)?;
-        let files = &self.workspace.files;
-        let edit =
-            MarkdownEdit::load_in(files, path, true, STAGE, config, |zone| zone == Zone::Wiki)?;
-        if config.is_meta_path(&edit.key) || is_capture(&tx, &edit.key) {
+        if config.is_meta_path(&edit.key) || is_capture(&self.connection, &edit.key) {
             return Err(invalid(STAGE, "请把回答保存到 Wiki 知识页"));
         }
-        ensure_editable(&tx, &edit.key, STAGE)?;
-        let marker = format!("<!-- wikra-answer:{key} -->");
-        let initial = render_synthesis(&conversation.conversation.title);
+        ensure_editable(&self.connection, &edit.key, STAGE)?;
+        let initial = render_synthesis(title);
         let before = edit.before.as_deref().unwrap_or(&initial);
-        if before.lines().any(|line| line.trim() == marker) {
+        if contains_marker(before) {
             return Ok(edit.key);
         }
         let parsed = Markdown::parse(before);
         if parsed.managed_false() {
-            return Err(invalid(STAGE, "这篇知识页已关闭 Wikra 托管"));
+            return Err(invalid(
+                STAGE,
+                "这篇笔记已设为仅自己维护（wikra-managed: false），无法自动写入",
+            ));
         }
-        let mut text = message.content.replace('<', "&lt;");
+        let page_title = if edit.before.is_none() {
+            title
+        } else {
+            parsed
+                .value("title")
+                .or(parsed.title.as_deref())
+                .unwrap_or_else(|| file_stem(&edit.key))
+        };
+        let mut text = message.content.replace('<', "&lt;").replace("[^", "&#91;^");
         let mut references = Vec::new();
         let mut unmatched = Vec::new();
+        let mut unverified = Vec::new();
         for (position, citation) in message.citations.iter().enumerate() {
+            let document = normalize_path(physical_path(&citation.path))
+                .ok()
+                .and_then(|path| catalog.paths.get(&path.to_lowercase()))
+                .map(|&index| &catalog.docs[index])
+                .filter(|doc| self.allows_model_source(&doc.path));
+            let reference = document.map_or_else(
+                || inline_text(&citation.title, 120),
+                |doc| {
+                    let anchor = citation
+                        .path
+                        .split_once(NOTE_ANCHOR)
+                        .map(|(_, anchor)| anchor);
+                    citation_reference(&note_locator(&doc.path, anchor), &citation.title)
+                },
+            );
+            let quote = document
+                .filter(|doc| doc.raw() && matches!(citation.kind.as_str(), "local" | "raw"))
+                .and_then(|doc| verified_answer_quote(files, &catalog, doc, citation));
+            let Some(quote) = quote else {
+                unverified.push(format!("- [{}] {reference}", citation.index));
+                continue;
+            };
             let base = format!("a{key}-{}", position + 1);
             let mut id = base.clone();
             let mut suffix = 2;
@@ -175,36 +240,107 @@ impl Storage {
             } else {
                 unmatched.push(footnote);
             }
-            let physical = physical_path(&citation.path);
-            let reference = files.markdown_key(physical).map_or_else(
-                |_| {
-                    format!(
-                        "{}（{}）",
-                        inline_text(&citation.title, 120),
-                        inline_text(&citation.path, 240),
-                    )
-                },
-                |normalized| {
-                    let anchor = citation
-                        .path
-                        .split_once(NOTE_ANCHOR)
-                        .map(|(_, anchor)| anchor);
-                    citation_reference(&note_locator(&normalized, anchor), &citation.title)
-                },
-            );
-            let quote = tidy(&citation.snippet, 240).replace('<', "&lt;");
             references.push(format!("[^{id}]: {reference} —— “{quote}”"));
         }
         let mut section = format!("{marker}\n## 问答沉淀\n\n{text}");
         if !unmatched.is_empty() {
             section.push_str(&format!("\n\n出处 {}", unmatched.join(" ")));
         }
-        if !references.is_empty() {
-            section.push_str(&format!("\n\n{}", references.join("\n")));
+        if !unverified.is_empty() {
+            section.push_str(&format!(
+                "\n\n### 参考来源（未经原文逐字核验）\n\n{}",
+                unverified.join("\n")
+            ));
         }
-        let after = parsed
+        let mut after = parsed
             .append_section(before, &section)
             .ok_or_else(|| conflict(STAGE, "请先修复目标页的人工保护标记或未闭合区块"))?;
-        edit.commit(tx, Some(&after), STAGE)
+        if !references.is_empty() {
+            after = Markdown::parse(&after)
+                .append_footnotes(&after, &references.join("\n"))
+                .ok_or_else(|| invalid(STAGE, "回答里有未闭合的代码块或注释，请补全后再保存"))?;
+        }
+        let path = edit.key.clone();
+        let summary = format!("保存对话回答至《{page_title}》");
+        let page_title = page_title.to_owned();
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let (_, time, batch) = apply::save_manual_pages(
+            &tx,
+            "问答保存",
+            &summary,
+            None,
+            vec![(edit, page_title, after)],
+        )?;
+        batch.commit(tx, STAGE)?;
+        self.bookkeep(&time, "问答保存", &summary);
+        Ok(path)
     }
+}
+
+fn verified_answer_quote(
+    files: &WorkspaceFiles,
+    catalog: &Catalog,
+    doc: &Document,
+    citation: &CitationDto,
+) -> Option<String> {
+    let anchor = citation
+        .path
+        .split_once(NOTE_ANCHOR)
+        .map(|(_, anchor)| anchor);
+    let (key, file) = files
+        .markdown_file_with(&doc.path, &catalog.config, |zone| zone != Zone::Exclude)
+        .ok()?;
+    if catalog.config.classify(&key) != Zone::Raw
+        && !catalog
+            .paths
+            .get(&key.to_lowercase())
+            .is_some_and(|&i| catalog.docs[i].raw())
+    {
+        return None;
+    }
+    let raw = String::from_utf8(read_source_file(&file, &note_locator(&key, anchor)).ok()?).ok()?;
+    let snippet = citation.snippet.trim();
+    if snippet.is_empty() {
+        return None;
+    }
+    let excerpt = if let Some(start) = raw.find(snippet) {
+        &raw[start..start + snippet.len()]
+    } else {
+        match_folded_excerpt(&raw, snippet)?
+    };
+    // The whole excerpt was verified. The footnote keeps one verbatim line from it.
+    let mut lines = excerpt
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let first = lines.next()?;
+    let line = if heading(first).is_some() {
+        lines.find(|line| heading(line).is_none()).unwrap_or(first)
+    } else {
+        first
+    };
+    Some(line.chars().take(240).collect())
+}
+
+fn match_folded_excerpt<'a>(raw: &'a str, snippet: &str) -> Option<&'a str> {
+    let needle = tidy(snippet, usize::MAX);
+    let start = tidy(raw, usize::MAX).find(&needle)?;
+    let end = start + needle.len();
+    let mut offset = 0;
+    let mut raw_start = None;
+    for word in raw.split_whitespace() {
+        let next = offset + word.len();
+        let position = word.as_ptr() as usize - raw.as_ptr() as usize;
+        if raw_start.is_none() && start < next {
+            raw_start = Some(position + start - offset);
+        }
+        if end <= next {
+            return raw.get(raw_start?..position + end - offset);
+        }
+        offset = next + 1;
+    }
+    None
 }

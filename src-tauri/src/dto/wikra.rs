@@ -47,6 +47,87 @@ pub(crate) struct LibraryTreeDto {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct OverviewRawSourceDto {
+    pub path: String,
+    pub name: String,
+    pub kind: &'static str,
+    pub kind_label: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OverviewLinkedPageDto {
+    pub path: String,
+    pub title: String,
+    pub short_title: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OverviewQuoteDto {
+    pub text: String,
+    pub source_label: String,
+    pub raw_path: Option<String>,
+    pub verified: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OverviewCardDto {
+    pub path: String,
+    pub code: String,
+    pub doc_type: String,
+    pub type_label: &'static str,
+    pub zone: Zone,
+    pub folder: String,
+    pub title: String,
+    pub summary: String,
+    pub updated_at: Option<String>,
+    pub citation_count: usize,
+    pub has_conflict: bool,
+    pub pending_conflict_ids: Vec<String>,
+    pub raw_sources: Vec<OverviewRawSourceDto>,
+    pub links: Vec<OverviewLinkedPageDto>,
+    pub quote: Option<OverviewQuoteDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OverviewHeatmapDayDto {
+    pub date: String,
+    pub weekday: u8,
+    pub is_today: bool,
+    pub is_future: bool,
+    pub compiles: usize,
+    pub citations: usize,
+    pub dropped: usize,
+    pub level: u8,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OverviewMcpStatusDto {
+    pub ready: bool,
+    pub wiki_folder_count: usize,
+    pub raw_allow_count: usize,
+    pub mcp_json_snippet: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WikraOverviewDto {
+    pub wiki_page_count: usize,
+    pub raw_file_count: usize,
+    pub open_conflict_count: usize,
+    pub pending_inbox_count: usize,
+    pub cards: Vec<OverviewCardDto>,
+    pub heatmap: Vec<OverviewHeatmapDayDto>,
+    pub total_compiles_18w: usize,
+    pub mcp: OverviewMcpStatusDto,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct DocCitationDto {
     pub id: String,
     pub ref_label: String,
@@ -601,49 +682,6 @@ pub(crate) struct TeachbackTurnDto {
     pub prompt: String,
     pub feedback: String,
     pub suggested_insight: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct GraphNodeDto {
-    pub id: String,
-    pub title: String,
-    pub zone: Zone,
-    pub folder: String,
-    pub doc_type: String,
-    pub degree: usize,
-    pub is_hub: bool,
-    pub is_orphan: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct GraphEdgeDto {
-    pub id: String,
-    pub from: String,
-    pub to: String,
-    pub kind: &'static str,
-    pub label: String,
-    pub snippet: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct GraphGapDto {
-    pub id: String,
-    pub title: String,
-    pub reason: String,
-    pub question: String,
-    pub from_path: String,
-    pub to_path: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct KnowledgeGraphDto {
-    pub nodes: Vec<GraphNodeDto>,
-    pub edges: Vec<GraphEdgeDto>,
-    pub gaps: Vec<GraphGapDto>,
 }
 
 #[derive(Serialize)]

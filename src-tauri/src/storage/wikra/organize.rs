@@ -70,6 +70,56 @@ impl ModelAccess {
 enum Compilation<'a> {
     Inbox(&'a InboxCompilation),
     Buffer(&'a BufferBatch),
+    Raw(&'a Source),
+}
+
+impl Storage {
+    pub(crate) fn prepare_raw_reorganization(
+        &self,
+        relative_path: &str,
+        allow_capture_fulltext: bool,
+    ) -> Result<Source, StorageError> {
+        let loaded = self.loaded_vault();
+        let physical = physical_path(relative_path);
+        let (key, file) = self
+            .workspace
+            .files
+            .markdown_file_with(physical, &loaded.config, |zone| zone != Zone::Exclude)
+            .map_err(|err| source_error(STAGE, err))?;
+        let registered_capture = self.is_capture_path(&key);
+        let capture = registered_capture || self.is_in_capture_dir(&key);
+        if loaded.config.is_meta_path(&key)
+            || !self.allows_model_source(&key)
+            || !(loaded.config.classify(&key) == Zone::Raw || registered_capture)
+        {
+            return Err(invalid(STAGE, "请选择允许发送给模型的原文"));
+        }
+        if capture && !allow_capture_fulltext {
+            return Err(invalid(
+                STAGE,
+                "随手记全文发送已关闭，可在设置中启用后重新整理",
+            ));
+        }
+        let anchor = relative_path
+            .split_once(NOTE_ANCHOR)
+            .map(|(_, anchor)| anchor);
+        let path = note_locator(&key, anchor);
+        let body = String::from_utf8(
+            read_source_file(&file, &path).map_err(|err| source_error(STAGE, err))?,
+        )
+        .map_err(|err| source_error(STAGE, io::Error::other(err)))?;
+        let parsed = Markdown::parse(&body);
+        let text = body[parsed.content_start..].trim().to_owned();
+        if text.is_empty() {
+            return Err(invalid(STAGE, "这篇原文还没有可整理的正文"));
+        }
+        let title = parsed
+            .value("title")
+            .or(parsed.title.as_deref())
+            .unwrap_or_else(|| super::documents::file_stem(&key))
+            .to_owned();
+        Ok(Source { title, path, text })
+    }
 }
 
 fn db(err: rusqlite::Error) -> StorageError {
@@ -126,41 +176,19 @@ fn render_synthesis(title: &str) -> String {
 impl Storage {
     pub(crate) fn list_organize_overview(&self) -> Result<OrganizeOverviewDto, StorageError> {
         let changesets = apply::list_changesets(&self.connection)?;
-        let dismissed = self.dismissed_ids(true)?;
+        let dismissed = self.dismissed_suggestion_ids()?;
         let mut suggestions = Vec::new();
-        for suggestion in self.list_wiki_suggestions()? {
-            let id = format!("review:{}", suggestion.id);
-            if !matches!(suggestion.status.as_str(), "pending" | "conflict")
-                || dismissed.contains(&id)
-            {
-                continue;
-            }
-            suggestions.push(OrganizeSuggestionDto {
-                id,
-                kind: "review",
-                kind_label: "待审改动",
-                title: format!("审阅《{}》的改动", suggestion.target_path),
-                detail: suggestion.reason,
-                action_label: "查看知识页",
-                page_path: suggestion.target_path,
-            });
-        }
-        for node in self
-            .get_knowledge_graph(false)?
-            .nodes
-            .into_iter()
-            .filter(|node| node.is_orphan && node.zone == Zone::Wiki)
-        {
-            let id = format!("orphan:{}", node.id);
+        for (page_path, title) in self.orphan_wiki_pages()? {
+            let id = format!("orphan:{page_path}");
             if !dismissed.contains(&id) {
                 suggestions.push(OrganizeSuggestionDto {
                     id,
                     kind: "orphan",
                     kind_label: "知识孤页",
-                    title: node.title,
+                    title,
                     detail: "这页还没有双链或引文，可以补充相关页或原文。".to_owned(),
                     action_label: "查看知识页",
-                    page_path: node.id,
+                    page_path,
                 });
             }
         }
@@ -174,33 +202,23 @@ impl Storage {
     }
 
     pub(crate) fn dismiss_suggestion(&self, id: &str) -> Result<(), StorageError> {
-        self.dismiss_wikra_item(id, true)
-    }
-
-    pub(crate) fn dismiss_graph_gap(&self, id: &str) -> Result<(), StorageError> {
-        self.dismiss_wikra_item(id, false)
-    }
-
-    fn dismiss_wikra_item(&self, id: &str, suggestion: bool) -> Result<(), StorageError> {
         if id.trim().is_empty() {
             return Err(invalid(STAGE, "未找到要忽略的项目"));
         }
-        let sql = if suggestion {
-            "INSERT OR IGNORE INTO dismissed_suggestions VALUES (?1)"
-        } else {
-            "INSERT OR IGNORE INTO dismissed_graph_gaps VALUES (?1)"
-        };
-        self.connection.execute(sql, [id]).map_err(db)?;
+        self.connection
+            .execute(
+                "INSERT OR IGNORE INTO dismissed_suggestions VALUES (?1)",
+                [id],
+            )
+            .map_err(db)?;
         Ok(())
     }
 
-    pub(super) fn dismissed_ids(&self, suggestion: bool) -> Result<HashSet<String>, StorageError> {
-        let sql = if suggestion {
-            "SELECT id FROM dismissed_suggestions"
-        } else {
-            "SELECT id FROM dismissed_graph_gaps"
-        };
-        let mut statement = self.connection.prepare(sql).map_err(db)?;
+    pub(super) fn dismissed_suggestion_ids(&self) -> Result<HashSet<String>, StorageError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT id FROM dismissed_suggestions")
+            .map_err(db)?;
         statement
             .query_map([], |row| row.get(0))
             .map_err(db)?

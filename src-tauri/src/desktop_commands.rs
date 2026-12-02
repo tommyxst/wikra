@@ -11,9 +11,9 @@ use crate::workspace::{capture_picker_path, picked_capture_directory, workspace_
 
 const INVALID_ROOT: &str = "请选择可访问的工作区文件夹";
 const INVALID_CAPTURE: &str =
-    "请选择工作区内的独立子文件夹存放笔记（不能直接选择根目录或应用状态目录）";
+    "请选择工作区内的子文件夹存放笔记，避开工作区根目录和 .wikra 等内部数据目录";
 const INVALID_RAW: &str =
-    "请选择工作区内的独立子文件夹作为原始文件目录（不能直接选择根目录或应用状态目录）";
+    "请选择工作区内的子文件夹存放原文，避开工作区根目录和 .wikra 等内部数据目录";
 const INVALID_MARKDOWN: &str =
     "请选择工作区内可访问的 UTF-8 Markdown 文件（不可选原始随手记或状态目录）";
 

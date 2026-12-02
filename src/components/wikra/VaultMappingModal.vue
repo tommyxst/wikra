@@ -52,33 +52,33 @@ interface FormFields {
 }
 
 const TYPE_DIR_ITEMS: ReadonlyArray<{ key: TypeDirKey; label: string; fieldTitle: string }> = [
-  { key: 'decision', label: '决策', fieldTitle: '决策类新页定向目录' },
-  { key: 'concept', label: '概念', fieldTitle: '概念类新页定向目录' },
-  { key: 'entity', label: '实体', fieldTitle: '实体类新页定向目录' },
-  { key: 'synthesis', label: '综合', fieldTitle: '综合类新页定向目录' },
+  { key: 'decision', label: '决策', fieldTitle: '决策类知识页默认文件夹' },
+  { key: 'concept', label: '概念', fieldTitle: '概念类知识页默认文件夹' },
+  { key: 'entity', label: '实体', fieldTitle: '实体类知识页默认文件夹' },
+  { key: 'synthesis', label: '综述', fieldTitle: '综述类知识页默认文件夹' },
 ]
 
 const EXTRA_TYPE_ITEMS = TYPE_DIR_ITEMS.slice(1)
 
 const ZONE_OPTIONS: ReadonlyArray<{ id: VaultZone; label: string }> = [
-  { id: 'exclude', label: '排除' },
-  { id: 'raw', label: '原料' },
-  { id: 'wiki', label: '知识' },
-  { id: 'human', label: '人工' },
+  { id: 'exclude', label: '忽略' },
+  { id: 'raw', label: '原文' },
+  { id: 'wiki', label: '知识页' },
+  { id: 'human', label: '个人' },
 ]
 
 const ZONE_LABELS: Record<VaultZone, string> = {
-  exclude: '排除',
-  raw: '原料',
-  wiki: '知识',
-  human: '人工',
+  exclude: '忽略',
+  raw: '原文',
+  wiki: '知识页',
+  human: '个人',
 }
 
 const RISK_META: Record<VaultLayoutRiskKind, { label: string; tone: string }> = {
   mixed_directory: { label: '混放', tone: 'warning' },
   duplicate_stem: { label: '重名', tone: 'warning' },
-  domain_bucket_subdirs: { label: '领域分桶', tone: 'info' },
-  nested_schema_found: { label: '发现 Schema', tone: 'success' },
+  domain_bucket_subdirs: { label: '按主题分目录', tone: 'info' },
+  nested_schema_found: { label: '发现规范文件', tone: 'success' },
 }
 
 const props = defineProps<{
@@ -417,24 +417,24 @@ const fieldErrors = computed<Record<string, string>>(() => {
     }
     const norm = normalizeVaultRelPath(val)
     if (!norm) {
-      errs[key] = `请填写位于「原料」区的${label}`
+      errs[key] = `请填写位于「原文」文件夹内的${label}`
       return
     }
     const zone = resolveVaultZone(norm, b)
     if (zone === 'exclude' || zone === 'wiki') {
-      errs[key] = '不能位于已排除或知识目录中，请调整路径'
+      errs[key] = '不能放在「忽略」或「知识页」文件夹里，请换一个位置'
       return
     }
     if (zone !== 'raw') {
       const coveredByExistingRow = rows.value.some((r) => matchesVaultPrefix(norm, r.path))
       if (coveredByExistingRow) {
-        errs[key] = '当前有效分区非「原料」，请先将对应目录设为原料或调整路径'
+        errs[key] = '这个位置目前不是「原文」文件夹，请先在上方设为「原文」或换一个位置'
       }
     }
   }
 
-  checkRawField('captureDir', f.captureDir, '随手记保存目录')
-  checkRawField('clipsDir', f.clipsDir, '收件箱剪藏目录')
+  checkRawField('captureDir', f.captureDir, '随手记保存文件夹')
+  checkRawField('clipsDir', f.clipsDir, '收件箱剪藏文件夹')
 
   const checkOptionalWikiDir = (key: string, val: string, msg: string) => {
     const syntaxErr = validateVaultRelPath(val)
@@ -451,14 +451,14 @@ const fieldErrors = computed<Record<string, string>>(() => {
   checkOptionalWikiDir(
     'newPageDir',
     f.newPageDir,
-    '有效分区必须为「知识」目录（不能落在原料、人工或排除区）',
+    '必须放在「知识页」文件夹内（不能放在原文、个人或忽略文件夹里）',
   )
 
   for (const item of TYPE_DIR_ITEMS) {
     checkOptionalWikiDir(
       `type_${item.key}`,
       f.typeDirs[item.key],
-      `${item.label}类定向目录的有效分区必须为「知识」目录`,
+      `${item.label}类默认文件夹必须放在「知识页」文件夹内`,
     )
   }
 
@@ -473,7 +473,7 @@ const fieldErrors = computed<Record<string, string>>(() => {
     } else {
       const z = resolveVaultZone(normSchema, b)
       if (z === 'exclude' || z === 'raw') {
-        errs.schemaPath = '规范文件不能位于已排除或原料目录中'
+        errs.schemaPath = '规范文件不能放在「忽略」或「原文」文件夹里'
       }
     }
   }
@@ -483,7 +483,7 @@ const fieldErrors = computed<Record<string, string>>(() => {
     if (!errs[key]) {
       const norm = normalizeVaultRelPath(val)
       if (norm && !/\.md$/i.test(norm)) {
-        errs[key] = '控制文件必须以 .md 结尾'
+        errs[key] = '文件名必须以 .md 结尾'
       }
     }
   }
@@ -491,12 +491,12 @@ const fieldErrors = computed<Record<string, string>>(() => {
   checkOptionalWikiMd(
     'indexPath',
     f.indexPath,
-    '目录总览页有效分区必须为「知识」目录，或留空关闭',
+    '目录总览页必须放在「知识页」文件夹内，或留空关闭',
   )
   checkOptionalWikiMd(
     'logPath',
     f.logPath,
-    '整理日志页有效分区必须为「知识」目录，或留空关闭',
+    '整理日志页必须放在「知识页」文件夹内，或留空关闭',
   )
 
   // Check collisions among 4 control files (schemaPath, indexPath, logPath, root SKILL.md)
@@ -511,7 +511,7 @@ const fieldErrors = computed<Record<string, string>>(() => {
     if (!mf.norm || errs[mf.key]) continue
     const lower = mf.norm.toLowerCase()
     if (seen.has(lower)) {
-      errs[mf.key] = `控制文件路径不能与${seen.get(lower)}重复`
+      errs[mf.key] = `这个路径不能与${seen.get(lower)}重复`
     } else {
       const label = mf.key === 'schemaPath' ? '规范文件' : mf.key === 'indexPath' ? '目录总览页' : '整理日志页'
       seen.set(lower, label)
@@ -584,9 +584,9 @@ const headerStatusPill = computed(() => {
   const st = configState.value?.configStatus
   if (st === 'corrupt') return { text: '配置文件无法读取', tone: 'error' }
   if (st === 'migrated_missing') return { text: '配置文件已缺失', tone: 'error' }
-  if (roleBuckets.value.wikiRoots.length === 0) return { text: '仅本地浏览', tone: 'info' }
-  if (st === 'standard_default') return { text: '标准默认布局', tone: '' }
-  return { text: `已配置 · ${roleBuckets.value.wikiRoots.length} 个知识目录`, tone: 'accent' }
+  if (roleBuckets.value.wikiRoots.length === 0) return { text: '只读浏览模式', tone: 'info' }
+  if (st === 'standard_default') return { text: '默认文件夹结构', tone: '' }
+  return { text: `已设置 · ${roleBuckets.value.wikiRoots.length} 个知识页文件夹`, tone: 'accent' }
 })
 
 const repairDiagnosticText = computed(() => {
@@ -707,7 +707,7 @@ async function runMappingScan() {
     }
 
     rows.value = sortRowsTreeOrder(nextRows)
-    emit('toast', '已完成只读结构扫描（已跳过所有排除目录，未覆盖现有选择）')
+    emit('toast', '已完成只读扫描（已跳过所有「忽略」文件夹，未改动现有选择）')
   } catch (err) {
     scanError.value = parseAppError(err)
   } finally {
@@ -795,7 +795,7 @@ function applyRecommendations() {
   if (!underPreExcluded(rec.logPath)) nextFields.logPath = rec.logPath || ''
 
   fields.value = nextFields
-  emit('toast', '已将推荐角色与落点填入编辑草稿（已跳过你标为排除的目录）')
+  emit('toast', '已填入推荐设置（保留了你设为「忽略」的文件夹）')
 }
 
 function restorePathAsRaw(targetPath: string) {
@@ -824,7 +824,7 @@ function restorePathAsRaw(targetPath: string) {
     mdCount: regCount,
     nonMdCount: null,
     suggestedZone: 'raw',
-    reason: '包含历史已登记原文，已追加为原料目录以防被 AI 改写或对外暴露',
+    reason: '包含之前保存过的原文，已设为「原文」文件夹以防被 AI 改写或对外公开',
     risks: [],
     suggestedTypeDir: null,
     suggestedNewPageDir: null,
@@ -840,7 +840,7 @@ function restoreAllD2AsRaw() {
   for (const v of violations) {
     restorePathAsRaw(v.path)
   }
-  emit('toast', `已将全部 ${violations.length} 个历史原文目录保留为「原料」角色`)
+  emit('toast', `已将全部 ${violations.length} 个历史原文文件夹保留为「原文」`)
 }
 
 function resetToSaved() {
@@ -979,9 +979,9 @@ function roleButtonTitle(row: DirRow, roleId: VaultZone, label: string): string 
   const parent = getParentRow(row)
   if (parent) {
     const pEff = effectiveRoleOf(parent)
-    if (pEff === 'exclude' && roleId !== 'exclude') return '父目录已排除'
+    if (pEff === 'exclude' && roleId !== 'exclude') return '上层文件夹已设为「忽略」'
     if (pEff === 'raw' && (roleId === 'wiki' || roleId === 'human')) {
-      return '原料子目录不可反向设为知识或人工'
+      return '「原文」里的子文件夹不能改为「知识页」或「个人」'
     }
   }
   return `设为${label}`
@@ -1005,20 +1005,20 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
     :class="{ 'overlay-stacked': stacked }"
     role="dialog"
     aria-modal="true"
-    aria-label="目录角色映射"
+    aria-label="设置文件夹用途"
     @click.self="!saving && emit('close')"
   >
     <div class="modal-window p05-modal">
       <div class="hud-head">
         <div class="row-flex">
-          <strong style="font-size:14px;">目录角色映射</strong>
+          <strong style="font-size:14px;">设置文件夹用途</strong>
           <span class="vault-chip" style="cursor:default;">{{ vaultName }}</span>
           <span class="pill" :class="headerStatusPill.tone">{{ headerStatusPill.text }}</span>
         </div>
         <button
           type="button"
           class="icon-btn"
-          aria-label="关闭目录角色映射"
+          aria-label="关闭设置文件夹用途"
           :disabled="saving"
           @click="emit('close')"
         >
@@ -1029,13 +1029,13 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
       <div class="modal-body">
         <div class="notice accent row-flex" style="flex-wrap:nowrap;align-items:flex-start;">
           <span style="color:var(--accent);display:inline-flex;flex:none;margin-top:2px;"><UiIcon name="shield" size="sm" /></span>
-          <span>仅设置目录角色，不移动文件、不改原件，也不影响 Obsidian 双链。</span>
+          <span>这里只告诉 Wikra 每个文件夹的用途，不会移动文件、不会改动原文，也不影响 Obsidian 双链。</span>
         </div>
 
         <ErrorNotice v-if="loadError" :error="loadError" />
 
         <div v-if="loading && !configState" class="hint" style="padding:12px 2px;">
-          正在读取当前知识库目录清单…
+          正在读取当前知识库文件夹列表…
         </div>
 
         <template v-else-if="configState">
@@ -1043,7 +1043,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           <div v-if="configState.configStatus === 'corrupt'" class="notice error row-between" role="alert">
             <span style="flex:1 1 300px;">
               <strong>正在修复损坏的配置文件（<code class="mono">{{ configState.configPath }}</code>）：</strong>
-              {{ repairDiagnosticText }}。核对下方目录角色并保存，即可重新保存合法配置。
+              {{ repairDiagnosticText }}。核对下方文件夹用途并保存，即可修复配置。
             </span>
             <button
               type="button"
@@ -1060,7 +1060,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           >
             <span style="flex:1 1 300px;">
               <strong>此前启用的配置文件已缺失（<code class="mono">{{ configState.configPath }}</code>）：</strong>
-              核对下方目录角色并保存即可重建配置，恢复 AI 整理与外部只读共享。
+              核对下方文件夹用途并保存，即可重新生成配置并恢复 AI 整理与外部只读访问。
             </span>
             <button
               type="button"
@@ -1082,33 +1082,33 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           <div v-if="d2Violations.length > 0" class="notice error" role="alert">
             <div class="row-between">
               <strong>
-                无法保存（历史原件保护）：以下 {{ d2Violations.length }} 个目录包含历史已登记原文素材，请保留或追加为「原料」角色后再保存
+                无法保存（原文保护）：以下 {{ d2Violations.length }} 个文件夹存有之前保存的原文素材，请保留为「原文」后再保存
               </strong>
               <button
                 v-if="d2Violations.length >= 2"
                 type="button"
                 class="btn danger-outline xs"
                 @click="restoreAllD2AsRaw"
-              >全部恢复为原料</button>
+              >全部保留为原文</button>
             </div>
             <div class="d2-list">
               <div v-for="v in d2Violations" :key="v.path" class="d2-item">
                 <span>
                   <code class="mono">{{ v.path }}/</code>
-                  （含 {{ v.count }} 篇历史已登记原文{{ findRowByPath(v.path) ? '' : ' · 深层子目录' }}）
+                  （含 {{ v.count }} 篇已保存原文{{ findRowByPath(v.path) ? '' : ' · 深层子文件夹' }}）
                 </span>
                 <button
                   type="button"
                   class="btn danger-outline xs"
                   @click="restorePathAsRaw(v.path)"
-                >{{ findRowByPath(v.path) ? `恢复 ${v.path}/ 为原料` : `追加 ${v.path}/ 为原料` }}</button>
+                >{{ findRowByPath(v.path) ? `恢复 ${v.path}/ 为原文` : `将 ${v.path}/ 设为原文` }}</button>
               </div>
             </div>
           </div>
 
           <!-- Backend RAW_ORIGIN_CONFLICT fallback banner -->
           <div v-if="rawOriginError && d2Violations.length === 0" class="notice error" role="alert">
-            <strong>无法保存（历史原件保护）：</strong>{{ rawOriginError }}
+            <strong>无法保存（原文保护）：</strong>{{ rawOriginError }}
           </div>
 
           <!-- Concurrent Version Conflict Banner -->
@@ -1133,8 +1133,8 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
             <div class="step-copy">
               <span class="step-num">1</span>
               <span>
-                <strong>先标排除再扫描：</strong>
-                先将隐私目录标为「排除」（已标记 {{ excludedDraftCount }} 项），再点扫描；已排除目录会在扫描前直接跳过，绝不读取其中文件名或正文。
+                <strong>先选「忽略」再扫描：</strong>
+                先把不想让 Wikra 碰的隐私文件夹设为「忽略」（已选 {{ excludedDraftCount }} 个），再点扫描；扫描时会直接跳过，不会读取里面的文件名和内容。
               </span>
             </div>
             <div class="row-flex">
@@ -1159,10 +1159,10 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 
           <div v-if="lastScan" class="row-between" style="font-size:12px;">
             <span class="hint">
-              已只读分析 {{ scannedRowCount }} 个目录，跳过 {{ excludedDraftCount }} 个排除目录。
-              <strong>扫描结果绝不自动覆盖已有配置</strong>，点击「填入推荐建议」后仅写入草稿且自动跳过已排除目录。
+              已分析 {{ scannedRowCount }} 个文件夹，跳过 {{ excludedDraftCount }} 个「忽略」文件夹。
+              <strong>扫描不会自动改动你的现有设置</strong>，点「填入推荐建议」也只会填进草稿并跳过已忽略的文件夹。
             </span>
-            <span class="hint">优先级：排除 &gt; 原料 &gt; 知识 / 人工</span>
+            <span class="hint">生效顺序：忽略 &gt; 原文 &gt; 知识页 / 个人</span>
           </div>
 
           <!-- Directory Role List -->
@@ -1185,8 +1185,8 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
                     class="icon-btn"
                     style="width:20px;height:20px;"
                     :disabled="effectiveRoleOf(row) === 'exclude'"
-                    :title="effectiveRoleOf(row) === 'exclude' ? '已排除目录禁止展开' : '展开或折叠子目录'"
-                    aria-label="展开或折叠子目录"
+                    :title="effectiveRoleOf(row) === 'exclude' ? '已忽略的文件夹不会展开' : '展开或折叠子文件夹'"
+                    aria-label="展开或折叠子文件夹"
                     @click="toggleExpand(row.path)"
                   >
                     <UiIcon
@@ -1205,18 +1205,18 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 
                   <span class="dir-path">{{ row.path }}/</span>
 
-                  <span v-if="effectiveRoleOf(row) === 'exclude'" class="pill">已屏蔽</span>
+                  <span v-if="effectiveRoleOf(row) === 'exclude'" class="pill">已忽略</span>
                   <span v-else-if="row.scanned && row.mdCount !== null" class="pill">{{ row.mdCount }} 篇</span>
                   <span v-else class="pill">待扫描</span>
 
-                  <span v-if="row.parentPath && row.role === null" class="pill">继承父目录</span>
+                  <span v-if="row.parentPath && row.role === null" class="pill">跟随上层</span>
                   <span
                     v-if="(registeredRawMap.get(row.path.toLowerCase()) || 0) > 0"
                     class="pill info"
-                  >已登记原文 {{ registeredRawMap.get(row.path.toLowerCase()) }} 篇</span>
+                  >含 {{ registeredRawMap.get(row.path.toLowerCase()) }} 篇原文</span>
                 </div>
 
-                <div class="role-seg" role="group" :aria-label="`${row.path} 目录角色`">
+                <div class="role-seg" role="group" :aria-label="`${row.path} 文件夹用途`">
                   <button
                     v-for="opt in ZONE_OPTIONS"
                     :key="opt.id"
@@ -1231,18 +1231,18 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 
               <div class="dir-row-sub">
                 <template v-if="effectiveRoleOf(row) === 'exclude'">
-                  <span>彻底屏蔽 · 扫描前直接跳过，禁止展开且不读取文件名与正文</span>
+                  <span>已忽略 · 不扫描、不搜索、不交给 AI</span>
                 </template>
                 <template
                   v-else-if="effectiveRoleOf(row) === 'wiki' && (registeredRawMap.get(row.path.toLowerCase()) || 0) > 0"
                 >
                   <span class="pill error">
-                    含 {{ registeredRawMap.get(row.path.toLowerCase()) }} 篇已登记原文
+                    含 {{ registeredRawMap.get(row.path.toLowerCase()) }} 篇原文
                   </span>
-                  <span style="color:var(--error);">包含历史已登记原文，请保留为「原料」角色</span>
+                  <span style="color:var(--error);">里面有之前保存过的原文，请保持为「原文」</span>
                 </template>
                 <template v-else-if="getParentRow(row) && effectiveRoleOf(getParentRow(row)!) === 'raw'">
-                  <span>原料子目录不可反向设为知识或人工（当前继承父目录原料角色，仅允许改为排除）</span>
+                  <span>属于「原文」的子文件夹，不能改为「知识页」或「个人」（如需隐藏可改为「忽略」）</span>
                 </template>
                 <template v-else-if="row.scanned">
                   <span
@@ -1260,28 +1260,28 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
                   <span v-if="row.reason">{{ row.reason }}</span>
                 </template>
                 <template v-else>
-                  <span>未扫描磁盘内容；可直接选择目录角色，或先标记排除后点扫描建议</span>
+                  <span>尚未扫描；你可以直接选定用途，或先标好「忽略」再点上方扫描</span>
                 </template>
               </div>
             </div>
 
             <div v-if="visibleRows.length === 0" class="dir-row">
-              <span class="hint">当前知识库根目录尚未检测到一级子目录，你可以直接在下方填写默认写入落点。</span>
+              <span class="hint">当前知识库里还没有子文件夹，你可以直接在下方填写默认保存位置。</span>
             </div>
           </div>
 
           <!-- Key Destinations & Control Files -->
           <div class="section-box">
             <div class="row-between">
-              <strong style="font-size:13px;">关键写入落点与控制文件</strong>
-              <span class="hint">均填写工作区相对路径；目录总览与整理日志可留空关闭</span>
+              <strong style="font-size:13px;">默认保存位置与辅助文件</strong>
+              <span class="hint">填写知识库内的相对路径；目录总览和整理日志留空则关闭</span>
             </div>
 
             <div class="form-grid">
               <div class="field">
                 <label for="vm-capture-dir">
-                  <span>随手记保存目录</span>
-                  <span class="hint">须位于原料区</span>
+                  <span>随手记保存文件夹</span>
+                  <span class="hint">须在「原文」文件夹内</span>
                 </label>
                 <div class="field-row">
                   <input
@@ -1306,8 +1306,8 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 
               <div class="field">
                 <label for="vm-clips-dir">
-                  <span>收件箱剪藏目录</span>
-                  <span class="hint">须位于原料区</span>
+                  <span>收件箱剪藏文件夹</span>
+                  <span class="hint">须在「原文」文件夹内</span>
                 </label>
                 <div class="field-row">
                   <input
@@ -1332,8 +1332,8 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 
               <div class="field">
                 <label for="vm-new-page-dir">
-                  <span>普通新页落点目录</span>
-                  <span class="hint">领域分桶建议单一落点</span>
+                  <span>新建知识页默认文件夹</span>
+                  <span class="hint">按主题分目录时建议统一存放</span>
                 </label>
                 <div class="field-row">
                   <input
@@ -1354,18 +1354,18 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
                   >选择</button>
                 </div>
                 <span v-if="fieldErrors.newPageDir" class="field-err">{{ fieldErrors.newPageDir }}</span>
-                <span v-else class="field-help">AI 新建普通知识页统一落此目录，不自动猜测领域分桶</span>
+                <span v-else class="field-help">AI 新建的知识页会统一存到这里，不会乱建子目录</span>
               </div>
 
               <div class="field">
                 <label for="vm-type-decision">
-                  <span>决策类新页定向目录</span>
+                  <span>决策类知识页默认文件夹</span>
                   <button
                     v-if="fields.typeDirs.decision"
                     type="button"
                     class="btn quiet xs"
                     @click="fields.typeDirs.decision = ''"
-                  >留空回落</button>
+                  >清空</button>
                 </label>
                 <div class="field-row">
                   <input
@@ -1386,13 +1386,13 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
                   >选择</button>
                 </div>
                 <span v-if="fieldErrors.type_decision" class="field-err">{{ fieldErrors.type_decision }}</span>
-                <span v-else class="field-help">同时作为原位元信息体检的决策类型唯一映射依据</span>
+                <span v-else class="field-help">批量补全页面属性时，也会据此识别「决策」类页面</span>
               </div>
 
               <!-- Collapsible extra type_dirs (concept / entity / synthesis) -->
               <div class="field full">
                 <div class="row-between">
-                  <span class="hint">其他类型定向目录（概念 / 实体 / 综合，留空默认回落普通新页落点）</span>
+                  <span class="hint">其他类型的默认文件夹（概念 / 实体 / 综述，留空则存到上方默认文件夹）</span>
                   <button
                     v-if="!hasExtraTypeValue"
                     type="button"
@@ -1400,9 +1400,9 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
                     @click="extraTypesOpen = !extraTypesOpen"
                   >
                     <UiIcon :name="showExtraTypes ? 'chevronDown' : 'chevronRight'" size="sm" />
-                    {{ showExtraTypes ? '收起其他类型' : '展开其他类型（概念 / 实体 / 综合）' }}
+                    {{ showExtraTypes ? '收起其他类型' : '展开其他类型（概念 / 实体 / 综述）' }}
                   </button>
-                  <span v-else class="pill">已按类型定向配置</span>
+                  <span v-else class="pill">已自定义分类存放</span>
                 </div>
 
                 <div v-if="showExtraTypes" class="extra-types-box">
@@ -1415,7 +1415,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
                           type="button"
                           class="btn quiet xs"
                           @click="fields.typeDirs[t.key] = ''"
-                        >留空回落</button>
+                        >清空</button>
                       </label>
                       <div class="field-row">
                         <input
@@ -1424,7 +1424,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
                           type="text"
                           class="mono"
                           spellcheck="false"
-                          placeholder="留空则默认写入普通新页落点"
+                          placeholder="留空则存到上方的新建知识页默认文件夹"
                           :class="{ invalid: Boolean(fieldErrors[`type_${t.key}`]) }"
                         >
                         <button
@@ -1445,7 +1445,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 
               <div class="field full">
                 <label for="vm-schema-path">
-                  <span>知识库规范文件（SCHEMA.md）</span>
+                  <span>整理规则说明文件（SCHEMA.md，可选）</span>
                   <button
                     v-if="detectedSchemaCandidate && normalizeVaultRelPath(fields.schemaPath) !== detectedSchemaCandidate"
                     type="button"
@@ -1486,7 +1486,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
                 >
                 <span v-if="fieldErrors.indexPath" class="field-err">{{ fieldErrors.indexPath }}</span>
                 <span v-else class="field-help">
-                  {{ normalizeVaultRelPath(fields.indexPath) ? '已开启托管目录总览' : '已关闭（不自动生成或校验目录总览页）' }}
+                  {{ normalizeVaultRelPath(fields.indexPath) ? '已开启：AI 整理后会自动更新这份目录页' : '已关闭（不自动维护目录总览页）' }}
                 </span>
               </div>
 
@@ -1511,7 +1511,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
                 >
                 <span v-if="fieldErrors.logPath" class="field-err">{{ fieldErrors.logPath }}</span>
                 <span v-else class="field-help">
-                  {{ normalizeVaultRelPath(fields.logPath) ? '已开启整理日志追加' : '已关闭（不自动写入日志页）' }}
+                  {{ normalizeVaultRelPath(fields.logPath) ? '已开启：每次整理后会自动追加一条记录' : '已关闭（不自动记录整理日志）' }}
                 </span>
               </div>
             </div>
@@ -1527,17 +1527,17 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
             </div>
             <div class="preview-grid">
               <div class="preview-cell">
-                <span class="preview-cell-title">AI 可整理的知识目录</span>
+                <span class="preview-cell-title">AI 可整理的知识页文件夹</span>
                 <div class="preview-chips">
                   <template v-if="roleBuckets.wikiRoots.length > 0">
                     <span v-for="w in roleBuckets.wikiRoots" :key="w" class="path-chip wiki">{{ w }}/</span>
                   </template>
-                  <span v-else class="pill warning">未指定（仅本地浏览 · AI 不会改写任何目录）</span>
+                  <span v-else class="pill warning">未指定（只读浏览模式 · AI 不会改写任何文件夹）</span>
                 </div>
               </div>
 
               <div class="preview-cell">
-                <span class="preview-cell-title">新页写入落点</span>
+                <span class="preview-cell-title">新知识页存放位置</span>
                 <div class="preview-chips" style="font-size:12px;">
                   <template v-if="destPreviewItems.length > 0">
                     <span v-for="(item, idx) in destPreviewItems" :key="item.label">
@@ -1545,24 +1545,24 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
                       {{ item.label }} → <code class="mono">{{ item.path }}/</code>
                     </span>
                   </template>
-                  <span v-else class="hint">未指定知识目录写入落点（AI 仅可更新已有知识页）</span>
+                  <span v-else class="hint">未指定新建位置（AI 只会更新已有的知识页）</span>
                 </div>
               </div>
 
               <div class="preview-cell">
-                <span class="preview-cell-title">外部 MCP 默认可见范围</span>
+                <span class="preview-cell-title">外部 AI 工具（MCP）默认可读范围</span>
                 <div class="preview-chips">
                   <template v-if="roleBuckets.wikiRoots.length > 0">
-                    <span class="hint">默认仅暴露：</span>
+                    <span class="hint">默认仅开放：</span>
                     <span v-for="w in roleBuckets.wikiRoots" :key="w" class="path-chip wiki">{{ w }}/</span>
-                    <span class="hint">及页内逐字短引</span>
+                    <span class="hint">及页内附带的原文引文</span>
                   </template>
-                  <span v-else class="pill warning">已暂停外部读取（外部 Agent 读不到任何文件）</span>
+                  <span v-else class="pill warning">已暂停外部读取（外部 AI 读不到任何文件）</span>
                 </div>
               </div>
 
               <div class="preview-cell">
-                <span class="preview-cell-title">彻底屏蔽目录（不检索、不扫描、不暴露）</span>
+                <span class="preview-cell-title">已忽略的文件夹（不扫描、不搜索、不对外公开）</span>
                 <div class="preview-chips">
                   <span v-for="ex in roleBuckets.excludeDirs" :key="ex" class="path-chip exclude">{{ ex }}</span>
                 </div>
@@ -1574,7 +1574,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 
       <div class="hud-foot">
         <span class="hint">
-          配置保存在 <code class="mono">{{ configState?.configPath || '.wikra/config.json' }}</code>，不移动文件也不修改原件
+          设置保存在 <code class="mono">{{ configState?.configPath || '.wikra/config.json' }}</code>，不移动文件也不改动原文
         </span>
         <div class="row-flex">
           <button
@@ -1595,7 +1595,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
             class="btn primary sm"
             :disabled="hasBlockers || saving || !configState"
             @click="handleSave"
-          >{{ saving ? '正在保存…' : '保存目录配置' }}</button>
+          >{{ saving ? '正在保存…' : '保存文件夹设置' }}</button>
         </div>
       </div>
     </div>

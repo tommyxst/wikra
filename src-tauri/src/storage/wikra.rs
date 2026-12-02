@@ -11,6 +11,7 @@ pub(crate) mod lint;
 pub(crate) mod markdown;
 mod metadata_backfill;
 pub(crate) mod organize;
+mod overview;
 mod vault_mapping;
 
 #[cfg(test)]

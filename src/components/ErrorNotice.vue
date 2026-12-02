@@ -24,9 +24,9 @@ const hasTechDetails = computed(() => Boolean(
     <details v-if="hasTechDetails" class="error-tech">
       <summary>技术详情</summary>
       <code>
-        <template v-if="parsed.code">code={{ parsed.code }}</template>
-        <template v-if="parsed.stage"> · stage={{ parsed.stage }}</template>
-        <template v-if="parsed.operationId"> · op={{ parsed.operationId }}</template>
+        <template v-if="parsed.code">错误码：{{ parsed.code }}</template>
+        <template v-if="parsed.stage"> · 环节：{{ parsed.stage }}</template>
+        <template v-if="parsed.operationId"> · 编号：{{ parsed.operationId }}</template>
         <template v-if="parsed.technicalDetail">{{ '\n' + parsed.technicalDetail }}</template>
       </code>
     </details>

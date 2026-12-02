@@ -1,6 +1,7 @@
 use crate::dto::wikra::{InboxItemDetailDto, InboxItemSummaryDto, InboxParagraphDto};
 use crate::platform::parse_http_url;
 
+use super::documents::{Catalog, SearchQuery};
 use super::markdown::{CodeFence, Markdown, heading};
 use super::organize::Source;
 use super::*;
@@ -218,7 +219,7 @@ fn map_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<InboxItemSummaryDto>
         raw_path: row.get(5)?,
         saved_at: row.get(6)?,
         read_time: if fetch_status == "stub" {
-            "待补全文".to_owned()
+            "待贴正文".to_owned()
         } else {
             format!("{} 分钟", words.div_ceil(300).max(1))
         },
@@ -369,7 +370,7 @@ impl Storage {
                 compiled: p.compiled,
             })
             .collect::<Vec<_>>();
-        let summary_points = paragraphs
+        let summary_points: Vec<String> = paragraphs
             .iter()
             .take(3)
             .map(|p| {
@@ -390,15 +391,46 @@ impl Storage {
              WHERE c.inbox_id = ?1 AND p.state <> 'reverted' ORDER BY p.path",
             )
             .map_err(db)?;
-        let related_page_paths: Vec<String> = pages
+        let recorded_paths: Vec<String> = pages
             .query_map([id], |row| row.get(0))
             .map_err(db)?
-            .filter(|row| {
-                row.as_ref()
-                    .map_or(true, |path: &String| self.path_is_visible(path))
-            })
             .collect::<Result<_, _>>()
             .map_err(db)?;
+        let catalog = Catalog::load(self)?;
+        let mut seen = HashSet::new();
+        let mut related_page_paths: Vec<_> = recorded_paths
+            .iter()
+            .filter_map(|path| catalog.paths.get(&path.to_lowercase()).copied())
+            .filter(|&index| catalog.docs[index].knowledge_page() && seen.insert(index))
+            .take(5)
+            .map(|index| catalog.docs[index].path.clone())
+            .collect();
+        if related_page_paths.len() < 5 {
+            let query = SearchQuery::new(
+                &std::iter::once(summary.title.as_str())
+                    .chain(summary_points.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+            let mut matches: Vec<_> = catalog
+                .docs
+                .iter()
+                .enumerate()
+                .filter(|(index, doc)| doc.knowledge_page() && !seen.contains(index))
+                .filter_map(|(_, doc)| {
+                    query
+                        .rank_document(doc, &doc.body[doc.parsed.content_start..])
+                        .map(|rank| (rank, &doc.path))
+                })
+                .collect();
+            matches.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+            related_page_paths.extend(
+                matches
+                    .into_iter()
+                    .take(5 - related_page_paths.len())
+                    .map(|(_, path)| path.clone()),
+            );
+        }
         Ok(InboxItemDetailDto {
             summary,
             summary_points,
@@ -538,7 +570,7 @@ impl Storage {
         if updated == 0 {
             return Err(invalid(
                 STAGE,
-                "段落不存在或已整理，如需修改请先撤销本次整理",
+                "这一段已经提炼过了；如果想重选，请先在「整理」页撤销那次记录",
             ));
         }
         self.open_inbox_item(id)

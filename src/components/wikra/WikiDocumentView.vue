@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from '../../api/client'
 import { parseAppError, type UiError } from '../../api/errors'
 import CaptureEditor from '../../CaptureEditor.vue'
+import type { MarkdownFormatAction } from '../../editor/markdownFormat'
 import ErrorNotice from '../ErrorNotice.vue'
 import MarkdownPreview from '../../MarkdownPreview.vue'
 import UiIcon from '../../UiIcon.vue'
@@ -59,11 +60,24 @@ const emit = defineEmits<{
 
 const propsExpanded = ref(false)
 const peekSections = ref<Record<string, boolean>>({})
+const sourceEditorRef = ref<InstanceType<typeof CaptureEditor> | null>(null)
+const splitPreview = ref(false)
 const sourceDraft = ref('')
 const dirty = ref(false)
 const saving = ref(false)
 const saveError = ref<UiError | null>(null)
 const versionConflict = ref(false)
+
+const sourceStats = computed(() => {
+  const text = sourceDraft.value
+  const chars = text.replace(/\s+/g, '').length
+  const lines = text.length === 0 ? 0 : text.split(/\r\n?|\n/).length
+  return { chars, lines }
+})
+
+function applyFormat(action: MarkdownFormatAction) {
+  sourceEditorRef.value?.runFormat(action)
+}
 
 const curtainOn = computed(() => Boolean(props.doc && props.recallCurtainPagePath === props.doc.path))
 const isHumanDoc = computed(() => props.doc?.zone === 'human')
@@ -557,9 +571,9 @@ onUnmounted(() => {
               type="button"
               class="btn sm"
               :class="{ primary: editorMode === 'source' }"
-              title="编辑原始 Markdown 源码 (Ctrl+E)"
+              title="编辑 Markdown 文档 (Ctrl+E)"
               @click="emit('update:editorMode', 'source')"
-            >源码</button>
+            >编辑</button>
             <button
               v-if="doc.citations.length > 0"
               type="button"
@@ -601,11 +615,11 @@ onUnmounted(() => {
               type="button"
               class="lint-toolbar-badge"
               :class="lintErrorCount > 0 ? 'error' : 'warn'"
-              title="点击前往整理中心查看并修复本页体检项"
+              title="点击前往整理页查看并修复本页问题"
               @click="emit('openPageLint', doc.path)"
             >
               <UiIcon name="alert" size="sm" />
-              <span>{{ lintErrorCount > 0 ? `${lintErrorCount + lintWarnCount} 项体检异常` : `${lintWarnCount} 项体检提醒` }}</span>
+              <span>{{ lintErrorCount > 0 ? `${lintErrorCount + lintWarnCount} 项格式问题` : `${lintWarnCount} 项检查提醒` }}</span>
             </button>
             <button
               type="button"
@@ -618,7 +632,161 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div class="doc-scroll" @scroll.passive="closeDisambig(); closeCiteHoverImmediately()">
+        <!-- Full-Height Balanced Markdown Editing Workspace -->
+        <div v-if="editorMode === 'source'" class="source-workspace" @keydown="handleSourceKeydown">
+          <div v-if="versionConflict || externalChanged || saveError" class="source-alerts">
+            <div v-if="versionConflict || externalChanged" class="external-reload-bar" role="status">
+              <span>
+                {{ versionConflict
+                  ? '本地文件已被外部（如 Obsidian）或后台整理修改，当前保存未覆盖磁盘文件。是否重新加载最新内容？'
+                  : '检测到本地文件已在外部更新，是否重新加载最新内容？' }}
+              </span>
+              <div style="display:flex;gap:6px;flex:none;">
+                <button type="button" class="btn sm primary" @click="reloadFromDisk">重新加载</button>
+                <button
+                  type="button"
+                  class="btn quiet sm"
+                  @click="versionConflict = false; emit('dismissExternal')"
+                >保留当前</button>
+              </div>
+            </div>
+            <ErrorNotice v-if="saveError" :error="saveError" />
+          </div>
+
+          <!-- Practical Markdown Formatting Toolbar -->
+          <div class="md-toolbar" role="toolbar" aria-label="Markdown 编辑工具栏">
+            <div class="md-toolbar-left">
+              <div class="md-tb-group">
+                <button type="button" class="md-tb-btn" title="撤销 (Ctrl+Z)" @mousedown.prevent @click="applyFormat('undo')">
+                  <UiIcon name="undo" size="sm" />
+                </button>
+                <button type="button" class="md-tb-btn" title="重做 (Ctrl+Y)" @mousedown.prevent @click="applyFormat('redo')">
+                  <svg class="ui-icon sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M15 14l5-5-5-5M20 9H9.5a5.5 5.5 0 0 0 0 11H13" />
+                  </svg>
+                </button>
+              </div>
+
+              <span class="md-tb-sep" aria-hidden="true" />
+
+              <div class="md-tb-group">
+                <button type="button" class="md-tb-btn mono" title="一级标题 (# )" @mousedown.prevent @click="applyFormat('h1')">H1</button>
+                <button type="button" class="md-tb-btn mono" title="二级标题 (## )" @mousedown.prevent @click="applyFormat('h2')">H2</button>
+                <button type="button" class="md-tb-btn mono" title="三级标题 (### )" @mousedown.prevent @click="applyFormat('h3')">H3</button>
+              </div>
+
+              <span class="md-tb-sep" aria-hidden="true" />
+
+              <div class="md-tb-group">
+                <button type="button" class="md-tb-btn" style="font-weight:700;" title="粗体 (Ctrl+B)" @mousedown.prevent @click="applyFormat('bold')">B</button>
+                <button type="button" class="md-tb-btn" style="font-style:italic;font-family:Georgia,serif;" title="斜体 (Ctrl+I)" @mousedown.prevent @click="applyFormat('italic')">I</button>
+                <button type="button" class="md-tb-btn" style="text-decoration:line-through;" title="删除线 (Ctrl+Shift+X)" @mousedown.prevent @click="applyFormat('strike')">S</button>
+                <button type="button" class="md-tb-btn mono" title="行内代码 (`code`)" @mousedown.prevent @click="applyFormat('code')">&lt;/&gt;</button>
+              </div>
+
+              <span class="md-tb-sep" aria-hidden="true" />
+
+              <div class="md-tb-group">
+                <button type="button" class="md-tb-btn" title="无序列表 (- )" @mousedown.prevent @click="applyFormat('ul')">• 列表</button>
+                <button type="button" class="md-tb-btn" title="有序列表 (1. )" @mousedown.prevent @click="applyFormat('ol')">1. 编号</button>
+                <button type="button" class="md-tb-btn" title="待办清单 (- [ ] )" @mousedown.prevent @click="applyFormat('task')">☑ 待办</button>
+                <button type="button" class="md-tb-btn" title="引用块 (> )" @mousedown.prevent @click="applyFormat('quote')">引用</button>
+                <button type="button" class="md-tb-btn" title="代码块 (```)" @mousedown.prevent @click="applyFormat('codeblock')">代码块</button>
+                <button type="button" class="md-tb-btn" title="分割线 (---)" @mousedown.prevent @click="applyFormat('hr')">分割线</button>
+              </div>
+
+              <span class="md-tb-sep" aria-hidden="true" />
+
+              <div class="md-tb-group">
+                <button type="button" class="md-tb-btn" title="插入链接 ([文字](url))" @mousedown.prevent @click="applyFormat('link')">
+                  <UiIcon name="link" size="sm" />
+                  <span>链接</span>
+                </button>
+                <button type="button" class="md-tb-btn accent" title="插入知识页双链并自动补全 ([[)" @mousedown.prevent @click="applyFormat('wikilink')">[[ 双链</button>
+                <button type="button" class="md-tb-btn" title="插入 Markdown 表格" @mousedown.prevent @click="applyFormat('table')">表格</button>
+              </div>
+            </div>
+
+            <div class="md-toolbar-right">
+              <button
+                type="button"
+                class="btn quiet sm"
+                :class="{ 'active-toggle': splitPreview }"
+                title="左右分屏实时预览渲染效果"
+                @click="splitPreview = !splitPreview"
+              >
+                <UiIcon name="split" size="sm" />
+                <span>实时预览</span>
+              </button>
+              <button
+                v-if="dirty"
+                type="button"
+                class="btn quiet sm"
+                :disabled="saving"
+                @click="discardSource"
+              >放弃</button>
+              <button
+                type="button"
+                class="btn sm"
+                :class="dirty ? 'primary' : 'quiet'"
+                :disabled="!dirty || saving"
+                title="保存改动到本地 Markdown 文件 (Ctrl+S)"
+                @click="saveSource"
+              >{{ saving ? '保存中…' : dirty ? '保存改动' : '已保存' }}</button>
+            </div>
+          </div>
+
+          <!-- Full-Height Editor + Optional Live Split Preview -->
+          <div class="source-panes" :class="{ 'is-split': splitPreview }">
+            <div class="source-editor-pane">
+              <CaptureEditor
+                ref="sourceEditorRef"
+                :model-value="sourceDraft"
+                editor-id="wiki-source-editor"
+                full-canvas
+                :wikilink-candidates="wikilinkCandidates"
+                placeholder-text="在此编辑 Markdown 文档，输入 [[ 或 【【 可自动补全关联知识页…"
+                @update:model-value="onSourceUpdate"
+              />
+            </div>
+
+            <div v-if="splitPreview" class="source-preview-pane" aria-label="实时预览">
+              <article class="prose source-preview-prose">
+                <MarkdownPreview
+                  :source="sourceDraft"
+                  :session="session"
+                  :base-path="doc.path"
+                  hide-frontmatter
+                  :doc-citations="doc.citations"
+                  @doc-cite="closeCiteHoverImmediately(); emit('openEvidence', $event)"
+                  @doc-cite-hover="handleDocCiteHover"
+                  @doc-cite-leave="scheduleCiteHide"
+                  @wikilink="handleWikilinkClick"
+                />
+              </article>
+            </div>
+          </div>
+
+          <!-- Compact Bottom Editor Status Strip -->
+          <div class="source-footer">
+            <div class="source-footer-left">
+              <span class="source-footer-title" :title="doc.title">{{ doc.title }}</span>
+              <span class="source-footer-sep">·</span>
+              <span>更新于 {{ shortDate(doc.updatedAt) }}</span>
+              <span class="source-footer-sep">·</span>
+              <span>100% 兼容 Obsidian 格式</span>
+            </div>
+            <div class="source-footer-right mono">
+              <span>{{ sourceStats.chars }} 字 · {{ sourceStats.lines }} 行</span>
+              <span class="source-sync-pill" :class="{ dirty }">
+                <span class="source-sync-dot" />
+                {{ dirty ? '未保存 (Ctrl+S)' : '已同步' }}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div v-else class="doc-scroll" @scroll.passive="closeDisambig(); closeCiteHoverImmediately()">
           <article class="doc-paper">
             <div class="doc-title-row">
               <h1>{{ doc.title }}</h1>
@@ -645,44 +813,9 @@ onUnmounted(() => {
 
             <ErrorNotice v-if="saveError" :error="saveError" style="margin-bottom:12px;" />
 
-            <template v-if="editorMode === 'source'">
-              <div class="source-editor-box" @keydown="handleSourceKeydown">
-                <div class="source-editor-bar">
-                  <span class="hint">
-                    {{ dirty ? '有未保存的改动（Ctrl+S 保存）' : '已与本地磁盘文件同步' }}
-                  </span>
-                  <div style="display:flex;gap:6px;">
-                    <button
-                      type="button"
-                      class="btn quiet sm"
-                      :disabled="!dirty || saving"
-                      @click="discardSource"
-                    >放弃修改</button>
-                    <button
-                      type="button"
-                      class="btn primary sm"
-                      :disabled="!dirty || saving"
-                      @click="saveSource"
-                    >{{ saving ? '保存中…' : '保存改动' }}</button>
-                  </div>
-                </div>
-                <CaptureEditor
-                  :model-value="sourceDraft"
-                  editor-id="wiki-source-editor"
-                  :wikilink-candidates="wikilinkCandidates"
-                  placeholder-text="在此编辑 Markdown 源码，输入 [[ 或 【【 可关联知识页…"
-                  @update:model-value="onSourceUpdate"
-                />
-              </div>
-              <p class="hint" style="margin-top:8px;">
-                100% 兼容 Obsidian 本地 Markdown 格式，保留所有自定义标签、换行符与语法块。
-              </p>
-            </template>
-
-            <template v-else>
               <div class="props-summary-bar">
                 <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
-                  <span v-if="isHumanDoc" class="pill info">人工文档 · 仅本地浏览</span>
+                  <span v-if="isHumanDoc" class="pill info">个人笔记 · AI 不自动改动</span>
                   <span v-else class="pill" :class="{ accent: doc.wikraCore }">{{ doc.typeLabel }}</span>
                   <span v-for="t in doc.tags" :key="t" class="pill">#{{ t }}</span>
                   <span v-if="!isHumanDoc" style="color:var(--muted);">参考了 {{ doc.citations.length }} 处原文</span>
@@ -704,10 +837,10 @@ onUnmounted(() => {
                     <span class="fm-key">页面状态</span>
                     <div class="fm-val">{{ doc.status }}</div>
                   </template>
-                  <span class="fm-key">目录角色</span>
+                  <span class="fm-key">所在分类</span>
                   <div class="fm-val">
                     {{ isHumanDoc
-                      ? '人工保留目录：仅本地浏览与手动编辑，AI 不会自动改写，外部 Agent 不可见'
+                      ? '个人自管文件夹：由你手动查看和编辑，AI 不自动改动，也不共享给外部工具'
                       : doc.wikraCore
                         ? '核心知识页：涉及结论变化时先请你确认'
                         : '常规知识页：后台自动补充，随时可撤销' }}
@@ -738,7 +871,7 @@ onUnmounted(() => {
               <div v-if="parsedBody" class="prose">
                 <template v-if="parsedBody.leadMarkdown">
                   <div v-if="curtainOn && !peekSections.lead" class="masked-body">
-                    <span>导语与摘要已遮蔽 —— 先在右侧试着用自己的话复述要点</span>
+                    <span>导语与摘要已遮住 —— 先在右侧试着用自己的话复述要点</span>
                     <button type="button" class="btn sm" @click="peekSection('lead')">展开核对</button>
                   </div>
                   <MarkdownPreview
@@ -760,7 +893,7 @@ onUnmounted(() => {
                 <template v-for="(sec, idx) in parsedBody.sections" :key="`${idx}-${sec.heading}`">
                   <h2>{{ sec.heading }}</h2>
                   <div v-if="curtainOn && !peekSections[`sec-${idx}`]" class="masked-body">
-                    <span>正文结论已遮蔽 —— 先在右侧试着复述这一节的核心要点</span>
+                    <span>正文结论已遮住 —— 先在右侧试着复述这一节的核心要点</span>
                     <button type="button" class="btn sm" @click="peekSection(`sec-${idx}`)">展开核对</button>
                   </div>
                   <MarkdownPreview
@@ -787,7 +920,7 @@ onUnmounted(() => {
                     </span>
                   </div>
                   <div v-if="curtainOn && !peekSections.human" class="masked-body" style="margin-bottom:0;">
-                    <span>「我的理解」已同步遮蔽 —— 复述后再展开核对或追加新想法</span>
+                    <span>「我的理解」已遮住 —— 复述后再展开核对或追加新想法</span>
                     <button type="button" class="btn sm" @click="peekSection('human')">展开核对</button>
                   </div>
                   <MarkdownPreview
@@ -830,7 +963,6 @@ onUnmounted(() => {
                   </template>
                 </section>
               </div>
-            </template>
           </article>
         </div>
       </div>
@@ -839,7 +971,7 @@ onUnmounted(() => {
         <div class="pane-header">
           <div style="min-width:0;">
             <div style="font-size:12.5px;font-weight:650;">
-              对照原文 · {{ evidenceRawDoc?.typeLabel || '原件' }}
+              对照原文 · {{ evidenceRawDoc?.typeLabel || '原文' }}
             </div>
             <div
               class="mono"
@@ -867,13 +999,13 @@ onUnmounted(() => {
         <div ref="evidenceBodyEl" class="evidence-body">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
             <div class="row-flex">
-              <span class="pill">只读原件</span>
+              <span class="pill">只读原文</span>
               <span v-if="evidenceRawDoc?.updatedAt" class="pill">{{ shortDate(evidenceRawDoc.updatedAt) }}</span>
               <span
                 v-if="evidenceContext"
                 class="pill"
                 :class="evidenceContext.verified ? 'success' : 'warning'"
-              >{{ evidenceContext.verified ? '已核对原件' : '原文有变动' }}</span>
+              >{{ evidenceContext.verified ? '与原文一致' : '原文有变动' }}</span>
             </div>
             <button
               v-if="evidenceRawDoc?.sourceUrl"
@@ -889,7 +1021,7 @@ onUnmounted(() => {
           <div class="quote-highlight">“{{ evidenceContext?.quote || evidenceCitation.quote || evidenceCitation.label }}”</div>
 
           <div class="kicker" style="margin-top:14px;">原文完整内容</div>
-          <p v-if="evidenceLoading" class="hint" style="margin-top:8px;">正在读取原件全文…</p>
+          <p v-if="evidenceLoading" class="hint" style="margin-top:8px;">正在读取原文全文…</p>
           <div v-else-if="evidenceRawDoc && evidenceParagraphs.length > 0" style="margin-top:8px;">
             <div
               v-for="(block, idx) in evidenceParagraphs"
@@ -899,7 +1031,7 @@ onUnmounted(() => {
               :class="{ located: idx === locatedEvidenceIndex }"
             >
               <div v-if="idx === locatedEvidenceIndex" style="margin-bottom:4px;">
-                <span class="pill accent">定位原段</span>
+                <span class="pill accent">引用所在段落</span>
               </div>
               <MarkdownPreview
                 :source="block"
@@ -920,7 +1052,7 @@ onUnmounted(() => {
             />
           </div>
           <p v-else class="hint" style="margin-top:8px;">
-            未找到对应原件文件，上方展示已记录的原文引文片段。
+            未找到对应原文文件，上方展示已记录的原文引用片段。
           </p>
         </div>
       </aside>
@@ -941,7 +1073,7 @@ onUnmounted(() => {
     >
       <div class="disambig-head">
         <span>「{{ disambig.target }}」对应 {{ disambig.matches.length }} 篇同名知识页</span>
-        <button type="button" class="icon-btn sm" aria-label="关闭消歧列表" @click="closeDisambig">&times;</button>
+        <button type="button" class="icon-btn sm" aria-label="关闭同名笔记选择列表" @click="closeDisambig">&times;</button>
       </div>
       <div class="disambig-list">
         <button
@@ -989,7 +1121,7 @@ onUnmounted(() => {
           v-if="citeHover.context"
           class="pill"
           :class="citeHover.context.verified ? 'success' : 'warning'"
-        >{{ citeHover.context.verified ? '已核对原件' : '原文有变动' }}</span>
+        >{{ citeHover.context.verified ? '与原文一致' : '原文有变动' }}</span>
         <span v-else-if="citeHover.loading" class="pill">核对中…</span>
       </div>
 
@@ -1015,7 +1147,7 @@ onUnmounted(() => {
           class="btn quiet xs"
           style="color:var(--accent);"
           @click="openEvidenceFromHover"
-        >分屏对照并定位原段 →</button>
+        >分屏查看原文位置 →</button>
       </div>
     </div>
   </div>

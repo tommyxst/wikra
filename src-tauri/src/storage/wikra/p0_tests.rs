@@ -465,18 +465,9 @@ fn keeps_manual_changes_when_reverting_three_pages_and_rebuilds_the_index() {
     assert!(after.starts_with(index) && after.contains("二期") && !after.contains("三期"));
     let after_log = fs::read_to_string(dir.0.join("wiki/log.md")).unwrap();
     assert!(after_log.starts_with(&log) && after_log.contains("[revert]"));
-    for include_meta in [false, true] {
-        let graph = storage.get_knowledge_graph(include_meta).unwrap();
-        assert!(
-            graph
-                .nodes
-                .iter()
-                .find(|node| node.id == orphan)
-                .unwrap()
-                .is_orphan
-        );
-        assert!(!graph.edges.iter().any(|edge| edge.from == "wiki/index.md"));
-    }
+    let orphans = storage.orphan_wiki_pages().unwrap();
+    assert!(orphans.iter().any(|(path, _)| path == orphan));
+    assert!(!orphans.iter().any(|(path, _)| path == "wiki/index.md"));
     fs::write(dir.0.join(edited), keep).unwrap();
     let full = storage.revert_changeset(&id).unwrap();
     assert_eq!(full.changeset.status, "reverted");

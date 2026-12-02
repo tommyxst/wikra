@@ -42,7 +42,7 @@ impl CompileContext {
         {
             return Err(AppError::from(conflict(
                 STAGE,
-                "整理材料或目录角色已变更，请重新整理",
+                "整理材料或文件夹设置已变化，请重新整理",
             )));
         }
         Ok(())
@@ -63,7 +63,7 @@ impl Storage {
         }
         if sources
             .iter()
-            .any(|source| !self.workspace.allows_model_source(&source.path))
+            .any(|source| !self.allows_model_source(&source.path))
         {
             return Err(invalid(STAGE, "整理材料已超出当前工作区范围"));
         }

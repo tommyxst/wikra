@@ -28,7 +28,7 @@ pub(crate) async fn set_credential(
                 "AUTH_FAILED",
                 "credential",
                 false,
-                "Windows 凭据管理器中找不到此普通凭据",
+                "在系统安全存储中找不到这条凭据",
             ));
         }
         storage.set_credential_reference(slot, linked.then_some(target.as_str()))?;
@@ -69,7 +69,7 @@ fn validate_secret(secret: &str, allow_bearer: bool) -> Result<&str, String> {
         return Err("密钥不能为空，且仅允许可见 ASCII 字符（不能含内部空格或换行）".into());
     }
     if token.encode_utf16().count() * size_of::<u16>() > CRED_MAX_CREDENTIAL_BLOB_SIZE {
-        return Err("密钥超过 Windows 凭据管理器的 UTF-16 上限（2560 字节）".into());
+        return Err("密钥太长，超过系统安全存储的上限（UTF-16 编码后最多 2560 字节）".into());
     }
     Ok(token)
 }
@@ -111,7 +111,7 @@ fn credential_error(error: io::Error) -> AppError {
         "AUTH_FAILED",
         "credential",
         true,
-        "无法查询 Windows 凭据管理器",
+        "无法访问系统安全存储",
         Some(error.to_string()),
     )
 }
@@ -147,7 +147,7 @@ pub(crate) fn service_token(
             "AUTH_FAILED",
             "credential",
             false,
-            "凭据为空或格式无效，请在工作区设置或 Windows 凭据管理器中更新",
+            "凭据为空或格式有误，请在工作区设置或系统安全存储中更新",
         )
     })
 }

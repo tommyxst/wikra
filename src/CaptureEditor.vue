@@ -6,6 +6,7 @@ import { Compartment, EditorState, Text } from '@codemirror/state'
 import { EditorView, keymap, placeholder } from '@codemirror/view'
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { captureMarkdown } from './captureMarkdown'
+import { runMarkdownFormat, type MarkdownFormatAction } from './editor/markdownFormat'
 import {
   backspaceMarkdownList,
   continueMarkdownListOnEnter,
@@ -23,6 +24,7 @@ const props = withDefaults(defineProps<{
   editorId?: string
   wikilinkCandidates?: WikilinkCandidate[]
   compactTooltip?: boolean
+  fullCanvas?: boolean
 }>(), {
   readonly: false,
   placeholderText: '记下现在想到的事…',
@@ -30,6 +32,7 @@ const props = withDefaults(defineProps<{
   editorId: 'note',
   wikilinkCandidates: undefined,
   compactTooltip: false,
+  fullCanvas: false,
 })
 const model = defineModel<string>({ required: true })
 const emit = defineEmits<{ ready: []; blur: []; 'composition-change': [composing: boolean] }>()
@@ -109,10 +112,14 @@ function newEditorState(doc: Text, lineSeparator: '\r\n' | '\n') {
     if (composing || editor.state.readOnly || completionStatus(editor.state) === 'active') return false
     return dedentMarkdownList(editor)
   }
+  const shortcutFormat = (action: MarkdownFormatAction) => (editor: EditorView) => {
+    if (composing || editor.state.readOnly) return false
+    return runMarkdownFormat(editor, action)
+  }
   const nonce = document.querySelector<HTMLStyleElement>('#capture-editor-style')?.nonce
   return EditorState.create({
     doc,
-    selection: { anchor: doc.length },
+    selection: { anchor: props.fullCanvas ? 0 : doc.length },
     extensions: [
       EditorState.lineSeparator.of(lineSeparator),
       nonce ? EditorView.cspNonce.of(nonce) : [],
@@ -134,6 +141,9 @@ function newEditorState(doc: Text, lineSeparator: '\r\n' | '\n') {
         { key: 'Enter', run: handleEnter, shift: handleShiftEnter },
         { key: 'Backspace', run: handleBackspace },
         { key: 'Tab', run: handleTab, shift: handleShiftTab },
+        { key: 'Mod-b', run: shortcutFormat('bold') },
+        { key: 'Mod-i', run: shortcutFormat('italic') },
+        { key: 'Mod-Shift-x', run: shortcutFormat('strike') },
         ...standardKeymap,
         ...historyKeymap,
       ]),
@@ -179,11 +189,21 @@ watch(model, (value) => {
 defineExpose({
   focus: () => view?.focus(),
   isCompleting: () => Boolean(view && completionStatus(view.state) !== null),
+  runFormat: (action: MarkdownFormatAction) => {
+    if (!view || composing || props.readonly) return false
+    return runMarkdownFormat(view, action)
+  },
 })
 </script>
 
 <template>
-  <div ref="host" class="capture-editor" @compositionstart.capture="startComposition" @compositionend="finishComposition" />
+  <div
+    ref="host"
+    class="capture-editor"
+    :class="{ 'is-full-canvas': fullCanvas }"
+    @compositionstart.capture="startComposition"
+    @compositionend="finishComposition"
+  />
 </template>
 
 <style scoped>
@@ -196,11 +216,31 @@ defineExpose({
   font: 1rem/1.65 var(--font-mono);
 }
 
+.capture-editor.is-full-canvas {
+  flex: 1 1 0;
+  height: 100%;
+  min-height: 0;
+  background: var(--canvas);
+  font: 14.5px/1.78 var(--font-ui);
+  overflow: hidden;
+}
+
 .capture-editor:focus-within { outline: 2px solid var(--accent); outline-offset: -2px; }
+.capture-editor.is-full-canvas:focus-within { outline: none; }
 .capture-editor :deep(.cm-editor) { height: 100%; }
 .capture-editor :deep(.cm-editor.cm-focused) { outline: none; }
-.capture-editor :deep(.cm-scroller) { font: inherit; }
+.capture-editor :deep(.cm-scroller) { font: inherit; overflow: auto; }
 .capture-editor :deep(.cm-content) { padding: 16px 20px; caret-color: var(--accent); }
+.capture-editor.is-full-canvas :deep(.cm-content) {
+  max-width: 920px;
+  width: 100%;
+  min-height: 100%;
+  margin: 0 auto;
+  padding: 24px 36px 96px;
+}
+:global(body[data-width="full"]) .capture-editor.is-full-canvas :deep(.cm-content) {
+  max-width: none;
+}
 .capture-editor :deep(.cm-line) { padding: 0; }
 .capture-editor :deep(.cm-placeholder) { color: var(--muted); }
 .capture-editor :deep(.cm-line.cm-md-h1) {
@@ -243,7 +283,14 @@ defineExpose({
 .capture-editor :deep(.cm-md-strong) { font-weight: 700; color: var(--text); }
 .capture-editor :deep(.cm-md-emphasis) { font-style: italic; }
 .capture-editor :deep(.cm-md-strikethrough) { text-decoration: line-through; }
-.capture-editor :deep(.cm-md-code) { background: var(--surface); color: var(--text-secondary); }
+.capture-editor :deep(.cm-md-code) {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--surface);
+  color: var(--text-secondary);
+}
 .capture-editor :deep(.cm-md-link) { color: var(--accent); text-decoration: underline; }
 .capture-editor :deep(.cm-md-wikilink) { color: var(--accent); }
 .capture-editor :deep(.cm-md-marker) { color: var(--accent); }

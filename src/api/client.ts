@@ -7,6 +7,7 @@ import type {
   ChangesetItem,
   ChatTurn,
   CitationContext,
+  CompileSummary,
   ConflictItem,
   ConflictStatus,
   ConversationDetail,
@@ -25,7 +26,6 @@ import type {
   InboxItemSummary,
   IndexRebuildResult,
   IntegrationsConfig,
-  KnowledgeGraph,
   LibraryTree,
   LintFinding,
   LintFixResult,
@@ -56,6 +56,7 @@ import type {
   WikiDocument,
   WikilinkCandidate,
   WikilinkResolution,
+  WikraOverview,
   WikiSuggestion,
 } from '../m2'
 
@@ -208,14 +209,19 @@ export const api = {
 
   teachbackTurn: (session: string, pagePath: string, step: number, userAnswer?: string) =>
     invoke<TeachbackTurn>('teachback_turn', { session, pagePath, step, userAnswer }),
-  saveAnswerToWiki: (session: string, conversationId: string, messageId: string, targetPath?: string) =>
-    invoke<DocumentDetail>('save_answer_to_wiki', { session, conversationId, messageId, targetPath }),
+  saveAnswerToWiki: (
+    session: string,
+    conversationId: string,
+    messageId: string,
+    targetPath?: string,
+    title?: string,
+  ) => invoke<DocumentDetail>('save_answer_to_wiki', { session, conversationId, messageId, targetPath, title }),
+  reorganizeRawDocument: (session: string, relativePath: string) =>
+    invoke<CompileSummary>('reorganize_raw_document', { session, relativePath }),
 
-  // Interactive Knowledge Graph
-  getKnowledgeGraph: (session: string, includeMetaPages: boolean) =>
-    invoke<KnowledgeGraph>('get_knowledge_graph', { session, includeMetaPages }),
-  dismissGraphGap: (session: string, gapId: string) =>
-    invoke<void>('dismiss_graph_gap', { session, gapId }),
+  // Studio Overview
+  getWikraOverview: (session: string) =>
+    invoke<WikraOverview>('get_wikra_overview', { session }),
 
   // P0.5 Vault Directory Mapping & In-Place Metadata Backfill
   getVaultConfig: (session: string) =>
@@ -346,6 +352,11 @@ export const api = {
     invoke<ConversationDetail>('get_conversation', { session, id }),
   deleteConversation: (session: string, id: string) =>
     invoke<void>('delete_conversation', { session, id }),
-  sendChatMessage: (session: string, conversationId: string | undefined, message: string) =>
-    invoke<ChatTurn>('send_chat_message', { session, conversationId, message }),
+  sendChatMessage: (
+    session: string,
+    conversationId: string | undefined,
+    message: string,
+    activePath?: string,
+    includeOneHop?: boolean,
+  ) => invoke<ChatTurn>('send_chat_message', { session, conversationId, message, activePath, includeOneHop }),
 }

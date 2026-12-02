@@ -14,40 +14,24 @@ pub(crate) struct BackgroundJob {
 }
 
 impl Storage {
-    pub(crate) fn enqueue_capture_jobs(
-        &mut self,
-        note_id: &str,
-        organize: bool,
-        memory: Option<&MemoryConfig>,
-    ) -> Result<bool, StorageError> {
-        self.enqueue_note_jobs(note_id, organize, memory, false)
-    }
-
     pub(crate) fn enqueue_note_jobs(
         &mut self,
         note_id: &str,
-        organize: bool,
         memory: Option<&MemoryConfig>,
         after_edit: bool,
     ) -> Result<bool, StorageError> {
-        if !organize && memory.is_none() {
+        let Some(config) = memory else {
             return Ok(false);
-        }
+        };
         let db_err = |e| database_error("background_jobs", Some(note_id), e);
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
-        // Publish both lanes together so an already-running worker can apply job priority.
-        let organized =
-            organize && Self::queue_organize(&tx, note_id, after_edit).map_err(db_err)?;
-        let synced = if let Some(config) = memory {
-            Self::queue_memory(&tx, config, Some(note_id), false, after_edit).map_err(db_err)? > 0
-        } else {
-            false
-        };
+        let synced =
+            Self::queue_memory(&tx, config, Some(note_id), false, after_edit).map_err(db_err)? > 0;
         tx.commit().map_err(db_err)?;
-        Ok(organized || synced)
+        Ok(synced)
     }
 
     pub(crate) fn enqueue_memory_sync(
@@ -125,6 +109,21 @@ impl Storage {
         &mut self,
         memory: Option<&MemoryConfig>,
     ) -> Result<Option<BackgroundJob>, StorageError> {
+        self.claim_background_job(memory, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_legacy_organize_job(
+        &mut self,
+    ) -> Result<Option<BackgroundJob>, StorageError> {
+        self.claim_background_job(None, true)
+    }
+
+    fn claim_background_job(
+        &mut self,
+        memory: Option<&MemoryConfig>,
+        legacy_organize: bool,
+    ) -> Result<Option<BackgroundJob>, StorageError> {
         let db_err = |e| database_error("background_jobs", None, e);
         let tx = self
             .connection
@@ -135,23 +134,26 @@ impl Storage {
                 "SELECT j.id, j.kind, j.note_id, n.relative_path, n.block_id, n.content_hash
                  FROM background_jobs j JOIN notes n ON n.id = j.note_id
                  WHERE j.status = 'queued' AND (
-                     j.kind = 'organize' OR (?1 AND j.kind = 'ov_write_resource')
+                     (?3 AND j.kind = 'organize') OR (?1 AND j.kind = 'ov_write_resource')
                      OR (?2 AND j.kind = 'ov_commit_memory')
                  )
-                 ORDER BY CASE j.kind WHEN 'ov_write_resource' THEN 0 WHEN 'organize' THEN 1 ELSE 2 END,
+                 ORDER BY (j.kind <> 'ov_write_resource'),
                           j.rowid ASC LIMIT 1",
                 params![
                     memory.is_some_and(|c| c.enabled && c.sync_resources),
                     memory.is_some_and(|c| c.enabled && c.commit_memories),
+                    legacy_organize,
                 ],
-                |r| Ok(BackgroundJob {
-                    id: r.get(0)?,
-                    kind: r.get(1)?,
-                    note_id: r.get(2)?,
-                    path: r.get(3)?,
-                    block_id: r.get(4)?,
-                    note_revision: r.get(5)?,
-                }),
+                |r| {
+                    Ok(BackgroundJob {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        note_id: r.get(2)?,
+                        path: r.get(3)?,
+                        block_id: r.get(4)?,
+                        note_revision: r.get(5)?,
+                    })
+                },
             )
             .optional()
             .map_err(db_err)?;

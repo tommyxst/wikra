@@ -16,7 +16,7 @@ use crate::model::MemoryConfig;
 use crate::platform::default_http_transport;
 use crate::settings::{self, AppSettings};
 use crate::storage::m2_answer::{OpenVikingRecall, validate_chat_question};
-use crate::storage::{Storage, m2::ModelConfig, m2::ORGANIZE_PROMPT, physical_path};
+use crate::storage::{Storage, m2::ModelConfig};
 
 type CommandResult<T> = Result<T, AppError>;
 
@@ -109,9 +109,6 @@ fn enabled_memory_provider(storage: &Storage) -> CommandResult<Option<OpenViking
 }
 
 pub(crate) fn queue_saved_note(storage: &mut Storage, note_id: &str, prefs: &AppSettings) -> bool {
-    let organize = prefs.auto_organize
-        && prefs.allow_note_fulltext_to_model
-        && storage.model_config().ok().flatten().is_some_and(|c| c.2);
     let memory = if prefs.auto_sync_memory {
         memory_config(storage)
             .ok()
@@ -121,7 +118,7 @@ pub(crate) fn queue_saved_note(storage: &mut Storage, note_id: &str, prefs: &App
         None
     };
     storage
-        .enqueue_capture_jobs(note_id, organize, memory.as_ref())
+        .enqueue_note_jobs(note_id, memory.as_ref(), false)
         .unwrap_or_else(|error| {
             eprintln!("保存后后台任务未入队（{}）", error.safe_message);
             false
@@ -144,113 +141,19 @@ fn process_background_job(app: &AppHandle, backfill: bool) -> CommandResult<bool
         {
             eprintln!("后台补推排队失败（{}）", error.safe_message);
         }
-        let emit_note = |note_id: &str| {
-            let _ = app.emit_to("main", "note-updated", json!({ "noteId": note_id }));
-        };
-        let can_send_capture = preferences
-            .as_ref()
-            .is_ok_and(|prefs| prefs.allow_note_fulltext_to_model);
-        let Some((note_id, organized)) = run_background_job(storage, can_send_capture, emit_note)?
-        else {
+        let Some(note_id) = run_background_job(storage)? else {
             return Ok(false);
         };
-        emit_note(&note_id);
-        if organized {
-            let _ = app.emit_to("main", "drawer-badge-updated", ());
-        }
+        let _ = app.emit_to("main", "note-updated", json!({ "noteId": note_id }));
         Ok(true)
     })
 }
 
-fn run_background_job(
-    storage: &mut Storage,
-    can_send_capture: bool,
-    started_organizing: impl FnOnce(&str),
-) -> CommandResult<Option<(String, bool)>> {
+fn run_background_job(storage: &mut Storage) -> CommandResult<Option<String>> {
     let config = memory_config(storage).ok().flatten().filter(|c| c.enabled);
     let Some(job) = storage.next_background_job(config.as_ref())? else {
         return Ok(None);
     };
-    if job.kind == "organize" {
-        started_organizing(&job.note_id);
-        if !storage.vault_policy_current() || !storage.allows_model_source(&job.path) {
-            storage.fail_organize_job(&job.id, &job.note_id, "笔记目录当前不可发送给模型")?;
-            return Ok(Some((job.note_id, true)));
-        }
-        if !can_send_capture
-            && (storage.is_capture_path(&job.path)
-                || storage.is_in_capture_dir(physical_path(&job.path)))
-        {
-            storage.fail_organize_job(
-                &job.id,
-                &job.note_id,
-                "随手记全文发送已关闭，可在设置中启用后重新整理",
-            )?;
-            return Ok(Some((job.note_id, true)));
-        }
-        match storage.prepare_organize_job(&job) {
-            Ok(mut input) => {
-                let result = (|| {
-                    let url = crate::model::chat_endpoint(&input.model.0)?;
-                    let token = model_token(storage, crate::model::is_local_or_lan(&url))
-                        .map_err(|e| e.safe_message)?;
-                    if let Some(provider) = config
-                        .as_ref()
-                        .and_then(|c| memory_provider(storage, c).ok())
-                    {
-                        let query: String = input
-                            .lines
-                            .iter()
-                            .map(|(_, line)| line.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                            .chars()
-                            .take(1000)
-                            .collect();
-                        if let Ok(hits) = provider.search(&query, 3, None, None) {
-                            let own_uri = storage
-                                .resource_batch(&job.path)
-                                .ok()
-                                .map(|(_, relative_uri)| provider.resource_uri(&relative_uri));
-                            input.related.extend(
-                                hits.into_iter()
-                                    .filter(|hit| own_uri.as_deref() != Some(hit.uri.as_str()))
-                                    .filter(|hit| storage.memory_uri_allowed(&hit.uri))
-                                    .map(|hit| {
-                                        json!({
-                                            "kind": hit.kind,
-                                            "provider": provider.provider_id(),
-                                            "path": hit.uri,
-                                            "title": hit.title,
-                                            "capturedAt": hit.updated_at,
-                                            "excerpt": hit.snippet,
-                                        })
-                                    }),
-                            );
-                        }
-                    }
-                    if !storage.vault_policy_current() || !storage.organize_input_allowed(&input) {
-                        return Err("整理资料的目录权限已变更".into());
-                    }
-                    crate::model::generate(
-                        &url,
-                        &input.model.1,
-                        token.as_deref(),
-                        ORGANIZE_PROMPT,
-                        json!({
-                            "lines": input.lines,
-                            "relatedNotes": input.related,
-                            "wikiTargets": input.wiki_targets,
-                        }),
-                    )
-                })();
-                storage.complete_organize_job(&input, result)?;
-            }
-            Err(message) => storage.fail_organize_job(&job.id, &job.note_id, &message)?,
-        }
-        return Ok(Some((job.note_id, true)));
-    }
-
     let provider = config
         .as_ref()
         .ok_or_else(|| "OpenViking 尚未启用".to_owned())
@@ -279,7 +182,7 @@ fn run_background_job(
         });
         storage.complete_memory_job(&job, result)?;
     }
-    Ok(Some((job.note_id, false)))
+    Ok(Some(job.note_id))
 }
 
 fn model_dto(storage: &Storage, config: ModelConfig) -> CommandResult<ModelConfigDto> {
@@ -497,20 +400,41 @@ pub(crate) async fn update_note(
     let prefs = settings::settings_path(&app)
         .and_then(|path| settings::read(&path))
         .unwrap_or_default();
-    let (detail, wake) = with_workspace(window, session, move |storage| {
-        update_note_and_queue(
+    let (detail, wake, buffer) = with_workspace(window, session, move |storage| {
+        let reorganize = reorganize.unwrap_or(true);
+        let (detail, wake) = update_note_and_queue(
             storage,
             &id_or_path,
             &expected_hash,
             &body,
-            reorganize.unwrap_or(true),
+            reorganize,
             &prefs,
-        )
+        )?;
+        let buffer = if detail.is_capture
+            && reorganize
+            && prefs.auto_organize
+            && prefs.allow_note_fulltext_to_model
+            && storage.allows_model_source(&detail.path)
+            && storage
+                .model_config()
+                .ok()
+                .flatten()
+                .is_some_and(|config| config.2)
+        {
+            storage.queue_edited_capture(&detail.id, prefs.buffer_seconds)?;
+            Some((storage.workspace_handle(), storage.buffer_seconds_left()?))
+        } else {
+            None
+        };
+        Ok((detail, wake, buffer))
     })
     .await?;
     let _ = app.emit_to("main", "note-updated", json!({ "noteId": detail.id }));
     if wake {
         wake_organize_worker(&app);
+    }
+    if let Some((workspace, seconds)) = buffer {
+        crate::wikra_commands::wake_buffer(&app, workspace, seconds);
     }
     Ok(detail)
 }
@@ -529,11 +453,6 @@ fn update_note_and_queue(
         id => id,
     };
     let wake = if let Some(id) = note_id {
-        let organize = reorganize
-            && storage
-                .model_config()
-                .map_err(|message| m2_err("organize", message))?
-                .is_some_and(|config| config.2);
         let memory = if prefs.auto_sync_memory {
             memory_config(storage).ok().flatten().filter(|config| {
                 config.enabled && (config.sync_resources || config.commit_memories)
@@ -541,8 +460,8 @@ fn update_note_and_queue(
         } else {
             None
         };
-        // A running job may already be working from the previous version. Keep one follow-up.
-        storage.enqueue_note_jobs(&id, organize, memory.as_ref(), true)? || organize
+        // An OpenViking upload may still be using the previous version.
+        storage.enqueue_note_jobs(&id, memory.as_ref(), true)?
     } else {
         false
     };
@@ -555,21 +474,8 @@ pub(crate) async fn trigger_note_organize(
     session: String,
     id_or_path: String,
 ) -> CommandResult<NoteDetailDto> {
-    let app = window.app_handle().clone();
-    let detail = with_workspace(window, session, move |storage| {
-        let enabled = storage
-            .model_config()
-            .map_err(|msg| m2_err("organize", msg))?
-            .is_some_and(|c| c.2);
-        if !enabled {
-            return Err(AppError::invalid("organize", "请先在设置中配置并启用模型"));
-        }
-        let note_id = storage.ensure_note_for_source(&id_or_path)?;
-        storage.enqueue_organize_job(&note_id)?;
-        storage.get_note_detail(&note_id).map_err(AppError::from)
-    })
-    .await?;
-    wake_organize_worker(&app);
+    let detail = get_note_detail(window.clone(), session.clone(), id_or_path).await?;
+    crate::wikra_commands::reorganize_raw_document(window, session, detail.locator.clone()).await?;
     Ok(detail)
 }
 
@@ -940,12 +846,14 @@ pub(crate) async fn send_chat_message(
     session: String,
     conversation_id: Option<String>,
     message: String,
+    active_path: Option<String>,
+    include_one_hop: Option<bool>,
 ) -> CommandResult<ChatTurnDto> {
     let app = window.app_handle().clone();
     let question = validate_chat_question(&message)?.to_owned();
     let local_question = question.clone();
     let (model, token, mut prepared, recall) =
-        with_workspace(window.clone(), session.clone(), move |storage| {
+        crate::wikra_commands::read_workspace(window.clone(), session.clone(), move |storage| {
             let config = storage
                 .model_config()
                 .map_err(|msg| m2_err("chat", msg))?
@@ -958,8 +866,12 @@ pub(crate) async fn send_chat_message(
             let ov_question = local_question.clone();
             let recall =
                 async_runtime::spawn_blocking(move || recall_openviking(provider, &ov_question));
-            let prepared =
-                storage.prepare_chat_turn(conversation_id.as_deref(), &local_question)?;
+            let prepared = storage.prepare_chat_turn(
+                conversation_id.as_deref(),
+                &local_question,
+                active_path.as_deref(),
+                include_one_hop.unwrap_or(false),
+            )?;
             Ok(((url, config.1), token, prepared, recall))
         })
         .await?;
@@ -975,7 +887,7 @@ pub(crate) async fn send_chat_message(
                 "VERSION_CONFLICT",
                 "chat",
                 true,
-                "目录角色已变更，请重新打开工作区后提问",
+                "文件夹设置已变化，请重新打开工作区后再提问",
             ));
         }
         prepared.refresh_scope(storage);

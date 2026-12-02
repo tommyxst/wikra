@@ -48,6 +48,13 @@ const visibleParas = computed(() =>
   props.readMode === 'highlights' ? allHighlighted.value : (props.item?.paragraphs || []),
 )
 
+function sourceTypeLabel(sourceType: string): string {
+  const lower = (sourceType || '').toLowerCase()
+  if (lower === 'web' || lower === 'url') return '网页'
+  if (lower === 'text' || lower === 'note') return '文本'
+  return sourceType || '文章'
+}
+
 function submitIngest() {
   const val = captureInput.value.trim()
   if (!val || props.ingesting) return
@@ -93,7 +100,7 @@ function submitStub() {
     <template v-else>
       <div class="doc-toolbar">
         <div style="display:flex;align-items:center;gap:8px;min-width:0;">
-          <span class="pill">{{ item.sourceType }}</span>
+          <span class="pill">{{ sourceTypeLabel(item.sourceType) }}</span>
           <span class="breadcrumb" :title="item.url || item.rawPath">
             {{ item.url || item.rawPath || '本地粘贴文档' }}
           </span>
@@ -141,7 +148,7 @@ function submitStub() {
           <header class="reader-head">
             <h1 style="font-size:23px;font-weight:700;letter-spacing:-0.02em;">{{ item.title }}</h1>
             <div class="reader-meta">
-              <span>{{ item.domain || item.sourceType }}</span>
+              <span>{{ item.domain || sourceTypeLabel(item.sourceType) }}</span>
               <span>·</span>
               <span>收藏于 {{ item.savedAt }}</span>
               <span>·</span>
@@ -184,9 +191,9 @@ function submitStub() {
           </header>
 
           <section v-if="item.fetchStatus === 'stub'" class="setting-card">
-            <strong>该网页需要登录后查看，已为你保存链接</strong>
+            <strong>未能自动抓取网页正文，已为你保存链接</strong>
             <p style="font-size:12.5px;color:var(--text-secondary);">
-              为了隐私安全，应用不会读取你的浏览器登录态。点上方「打开原网页 ↗」阅读后，把想保留的内容粘贴到下方即可存为本地原文：
+              该网页可能需要登录、有访问限制或暂时无法直连（应用不会读取浏览器登录态）。点上方「打开原网页 ↗」阅读后，把想保留的内容粘贴到下方即可存为本地原文：
             </p>
             <textarea
               v-model="stubPaste"

@@ -1,4 +1,4 @@
-use tauri::{Manager, WebviewWindow, async_runtime};
+use tauri::{Emitter, Manager, WebviewWindow, async_runtime};
 
 use crate::capture_commands::{with_workspace, workspace_for_session};
 use crate::dto::AppError;
@@ -25,7 +25,7 @@ async fn blocking<T: Send + 'static>(
     })?
 }
 
-async fn read_workspace<T: Send + 'static>(
+pub(crate) async fn read_workspace<T: Send + 'static>(
     window: WebviewWindow,
     session: String,
     action: impl FnOnce(&mut Storage) -> CommandResult<T> + Send + 'static,
@@ -101,6 +101,14 @@ pub(crate) async fn list_library_tree(
     session: String,
 ) -> CommandResult<LibraryTreeDto> {
     read_workspace(window, session, |storage| Ok(storage.list_library_tree()?)).await
+}
+
+#[tauri::command]
+pub(crate) async fn get_wikra_overview(
+    window: WebviewWindow,
+    session: String,
+) -> CommandResult<WikraOverviewDto> {
+    read_workspace(window, session, |storage| Ok(storage.get_wikra_overview()?)).await
 }
 
 #[tauri::command]
@@ -260,6 +268,58 @@ pub(crate) async fn compile_inbox_item(
 }
 
 #[tauri::command]
+pub(crate) async fn reorganize_raw_document(
+    window: WebviewWindow,
+    session: String,
+    relative_path: String,
+) -> CommandResult<CompileSummaryDto> {
+    let app = window.app_handle().clone();
+    let preferences = crate::settings::settings_path(&app)
+        .and_then(|path| crate::settings::read(&path))
+        .map_err(|_| {
+            AppError::from_message(
+                "SETTINGS_FAILED",
+                STAGE,
+                true,
+                "无法读取发送原文的设置，请检查设置后重试",
+            )
+        })?;
+    let (source, model, context) =
+        read_workspace(window.clone(), session.clone(), move |storage| {
+            let source = storage.prepare_raw_reorganization(
+                &relative_path,
+                preferences.allow_note_fulltext_to_model,
+            )?;
+            let model = ModelAccess::load(storage)?.ok_or_else(|| {
+                AppError::invalid("wikra_organize", "请先在设置中配置并启用模型，再整理原文")
+            })?;
+            let context = storage.prepare_compilation(std::slice::from_ref(&source))?;
+            Ok((source, model, context))
+        })
+        .await?;
+    let (source, alias, output) = blocking(move || {
+        let output = model.compile(context, std::slice::from_ref(&source))?;
+        Ok((source, model.alias, output))
+    })
+    .await?;
+    let (changeset, summary) = with_workspace(window, session, move |storage| {
+        Ok(storage.apply_raw_compilation(&source, &alias, output)?)
+    })
+    .await?;
+    let _ = app.emit_to(
+        "main",
+        "wikra-organize-finished",
+        serde_json::json!({
+            "changesetId": changeset.id,
+            "compileSummary": summary,
+            "quietOrganize": preferences.quiet_organize,
+            "summary": (!preferences.quiet_organize).then_some(changeset.summary),
+        }),
+    );
+    Ok(summary)
+}
+
+#[tauri::command]
 pub(crate) async fn list_organize_overview(
     window: WebviewWindow,
     session: String,
@@ -397,7 +457,10 @@ pub(crate) async fn run_semantic_lint(
         let plan = storage.prepare_semantic_lint(&scope)?;
         let model = if plan.needs_model() {
             Some(ModelAccess::load(storage)?.ok_or_else(|| {
-                AppError::invalid("wikra_lint", "请先在设置中配置并启用模型，再运行语义体检")
+                AppError::invalid(
+                    "wikra_lint",
+                    "请先在设置中配置并启用模型，再运行 AI 查重与找矛盾",
+                )
             })?)
         } else {
             None
@@ -571,36 +634,18 @@ pub(crate) async fn save_answer_to_wiki(
     conversation_id: String,
     message_id: String,
     target_path: Option<String>,
+    title: Option<String>,
 ) -> CommandResult<DocumentDetailDto> {
     let key = with_workspace(window.clone(), session.clone(), move |storage| {
-        Ok(storage.save_answer_to_wiki(&conversation_id, &message_id, target_path.as_deref())?)
+        Ok(storage.save_answer_to_wiki(
+            &conversation_id,
+            &message_id,
+            target_path.as_deref(),
+            title.as_deref(),
+        )?)
     })
     .await?;
     read_document_detail(window, session, key).await
-}
-
-#[tauri::command]
-pub(crate) async fn get_knowledge_graph(
-    window: WebviewWindow,
-    session: String,
-    include_meta_pages: bool,
-) -> CommandResult<KnowledgeGraphDto> {
-    read_workspace(window, session, move |storage| {
-        Ok(storage.get_knowledge_graph(include_meta_pages)?)
-    })
-    .await
-}
-
-#[tauri::command]
-pub(crate) async fn dismiss_graph_gap(
-    window: WebviewWindow,
-    session: String,
-    gap_id: String,
-) -> CommandResult<()> {
-    with_workspace(window, session, move |storage| {
-        Ok(storage.dismiss_graph_gap(&gap_id)?)
-    })
-    .await
 }
 
 #[tauri::command]

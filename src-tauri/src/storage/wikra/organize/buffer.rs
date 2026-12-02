@@ -54,7 +54,8 @@ pub(crate) fn schedule_capture(
         .map_err(db)?
     };
     conn.execute(
-        "INSERT INTO capture_buffer_queue(note_id, queued_at, due_at) VALUES (?1, ?2, ?3)",
+        "INSERT INTO capture_buffer_queue(note_id, queued_at, due_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(note_id) DO UPDATE SET due_at = excluded.due_at WHERE due_at IS NULL",
         params![note_id, queued_at, due_at],
     )
     .map_err(db)?;
@@ -71,6 +72,20 @@ fn flush(conn: &Connection, now: i64) -> Result<(), StorageError> {
 }
 
 impl Storage {
+    pub(crate) fn queue_edited_capture(
+        &mut self,
+        note_id: &str,
+        seconds: u32,
+    ) -> Result<(), StorageError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let (_, time) = database_identity(&tx, STAGE)?;
+        schedule_capture(&tx, note_id, &time, CaptureMode::Queue(seconds))?;
+        tx.commit().map_err(db)
+    }
+
     pub(crate) fn capture_receipt(
         &self,
         record: SavedRecord,

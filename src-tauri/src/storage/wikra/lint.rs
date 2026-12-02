@@ -129,7 +129,7 @@ fn structure(storage: &Storage, catalog: &Catalog) -> Result<Vec<Finding>, Stora
                         "warn",
                         identity,
                         Some(link.line),
-                        format!("找不到链接锚点「{}」", link.target),
+                        format!("链接指向的小节标题「{}」不存在", link.target),
                     );
                     issue
                         .dto
@@ -144,7 +144,10 @@ fn structure(storage: &Storage, catalog: &Catalog) -> Result<Vec<Finding>, Stora
                         "warn",
                         identity,
                         Some(link.line),
-                        format!("「{}」对应多篇页面，请使用路径区分", link.target),
+                        format!(
+                            "有多个同名笔记叫「{}」，建议加上文件夹路径区分",
+                            link.target
+                        ),
                     );
                     issue.dto.related_paths = targets
                         .iter()
@@ -173,7 +176,7 @@ fn structure(storage: &Storage, catalog: &Catalog) -> Result<Vec<Finding>, Stora
                         } else {
                             format!("[[{target}|{}]]", link.label)
                         };
-                        issue.dto.fix = Some(fix("one_click", "一键改链"));
+                        issue.dto.fix = Some(fix("one_click", "修复链接"));
                         issue.dto.related_paths.push(candidate.path.clone());
                         issue.edit = Some(Action::FixLink {
                             span: link.span.clone(),
@@ -207,7 +210,7 @@ fn structure(storage: &Storage, catalog: &Catalog) -> Result<Vec<Finding>, Stora
                     "error",
                     &identity,
                     Some(note.line),
-                    format!("脚注「{}」的短引与原文不符", note.ref_label),
+                    format!("引用「{}」摘录的原话与原文不一致", note.ref_label),
                 );
                 issue.dto.related_paths.push(citation.raw_path);
                 findings.push(issue);
@@ -225,7 +228,7 @@ fn structure(storage: &Storage, catalog: &Catalog) -> Result<Vec<Finding>, Stora
                 "warn",
                 &id,
                 None,
-                "页面仍保留已关闭或不存在的冲突标记".to_owned(),
+                "页头还留着已处理完的分歧标记".to_owned(),
             );
             if editable && super::markdown::remove_conflict_marker(&page.body, &id).is_some() {
                 issue.dto.fix = Some(fix("safe", "清理标记"));
@@ -240,7 +243,7 @@ fn structure(storage: &Storage, catalog: &Catalog) -> Result<Vec<Finding>, Stora
                 "error",
                 &page.body,
                 None,
-                "保护标记、注释或代码块未闭合，无法安全写入".to_owned(),
+                "页面里有未闭合的代码块、注释或保护标记，AI 暂无法自动修改".to_owned(),
             );
             issue.dto.fix = None;
             findings.push(issue);
@@ -252,7 +255,7 @@ fn structure(storage: &Storage, catalog: &Catalog) -> Result<Vec<Finding>, Stora
                 "info",
                 &page.title,
                 None,
-                "这篇页面还没有双链或原文引用".to_owned(),
+                "这篇笔记还没有关联其他页面或标注原文出处".to_owned(),
             ));
         }
         if page.parsed.text_chars < 80 && page.parsed.footnotes.is_empty() {
@@ -319,9 +322,9 @@ fn structure(storage: &Storage, catalog: &Catalog) -> Result<Vec<Finding>, Stora
                 page_title: "知识库索引".into(),
                 line: None,
                 related_paths: Vec::new(),
-                message: "索引托管块与当前知识页不同步".into(),
+                message: "总目录页还未包含最新页面变动".into(),
                 dismissed: false,
-                fix: Some(fix("safe", "同步目录")),
+                fix: Some(fix("safe", "更新总目录")),
                 evidence: None,
             },
             edit: None,
@@ -421,7 +424,7 @@ impl Storage {
         catalog: &Catalog,
         start: Instant,
     ) -> Result<LintReportDto, StorageError> {
-        let dismissed = self.dismissed_ids(true)?;
+        let dismissed = self.dismissed_suggestion_ids()?;
         let mut seen = HashSet::new();
         let mut findings: Vec<_> = structure(self, catalog)?
             .into_iter()
@@ -613,7 +616,7 @@ impl Storage {
                     .paths
                     .get(&key.to_lowercase())
                     .filter(|&&id| catalog.docs[id].knowledge_page())
-                    .ok_or_else(|| invalid(STAGE, "请选择知识页进行体检"))?;
+                    .ok_or_else(|| invalid(STAGE, "请选择一篇知识页进行检查"))?;
                 let outgoing: HashSet<_> = catalog
                     .relations(&catalog.docs[root])
                     .filter(|(_, kind, _, _)| *kind == "link")
@@ -782,7 +785,7 @@ impl Storage {
         findings: Vec<LintFindingDto>,
     ) -> Result<Vec<LintFindingDto>, StorageError> {
         let catalog = Catalog::load(self)?;
-        let dismissed = self.dismissed_ids(true)?;
+        let dismissed = self.dismissed_suggestion_ids()?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -826,7 +829,7 @@ impl Storage {
             .into_iter()
             .find(|finding| finding.id == id && finding.rule == "semantic_contradiction")
             .and_then(|finding| finding.evidence)
-            .ok_or_else(|| AppError::invalid(STAGE, "这条语义矛盾已失效，请重新体检"))?;
+            .ok_or_else(|| AppError::invalid(STAGE, "相关笔记已改动，请重新检查"))?;
         self.create_conflict_if_new(
             &format!("语义矛盾：{} / {}", finding.title_a, finding.title_b),
             &finding.title_a,
@@ -868,7 +871,7 @@ impl SemanticPlan {
                         .path_allows(&page.path, config, |zone| zone == Zone::Wiki)
             })
         {
-            return Err(conflict(STAGE, "体检范围已变更，请重新选择知识页").into());
+            return Err(conflict(STAGE, "文件夹设置已变化，请重新选择检查范围").into());
         }
         Ok(())
     }

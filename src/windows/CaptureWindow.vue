@@ -36,6 +36,8 @@ const exitRequested = ref(false)
 const composing = ref(false)
 const windowError = ref<UiError | null>(null)
 const copyStatus = ref('')
+const autoOrganize = ref(true)
+const defaultCaptureMode = computed<CaptureCommitMode>(() => (autoOrganize.value ? 'queue' : 'only'))
 
 // Session-scoped wikilink candidates loaded directly via list_wikilink_candidates
 const wikilinkCandidates = ref<WikilinkCandidate[]>([])
@@ -59,13 +61,13 @@ const hasWriteError = computed(() => Boolean(draftError.value || saveError.value
 const showEscape = computed(() => Boolean(draftError.value || saveError.value || windowError.value || recoveryErrors.value.length))
 
 const draftStatus = computed(() => {
-  if (composing.value) return '中文组词期：Enter 与 Esc 优先交给输入法'
+  if (composing.value) return '正在输入拼音：回车与 Esc 仅用于选词'
   if (saving.value) return '正在保存原文…'
   if (savedMessage.value) return savedMessage.value
   if (revision.value !== persistedRevision.value) {
-    return draftError.value ? '最新编辑暂存内存（写盘失败）' : '正在保留草稿…'
+    return draftError.value ? '自动保存失败，内容暂未写入硬盘' : '正在保存草稿…'
   }
-  return body.value ? 'Esc 仅收起并保留草稿，绝不误提交' : '支持 Markdown 与输入 [[ 或 【【 关联已有知识页'
+  return body.value ? '按 Esc 只会收起窗口并保留草稿，不会误提交' : '支持 Markdown，输入 [[ 可关联已有笔记'
 })
 
 function focusCaptureEditor() {
@@ -83,6 +85,7 @@ async function syncThemeFromSettings() {
   syncThemeFromCache()
   try {
     const s = await api.getAppSettings()
+    autoOrganize.value = s.autoOrganize !== false
     applyBodyPreferences(s.theme === 'paper' ? 'paper' : 'slate', s.docWidth === 'full' ? 'full' : 'readable')
   } catch {
     // Main-window-only settings command falls back cleanly to shared localStorage theme cache.
@@ -255,10 +258,10 @@ async function commitWithMode(mode: CaptureCommitMode) {
     recoveryErrors.value = recoveryErrors.value.filter(({ requestId }) => requestId !== capture.requestId)
     pendingCapture.value = null
     if (revision.value === capture.revision) body.value = ''
-    savedMessage.value = mode === 'only'
+    savedMessage.value = !res.queued
       ? '已保存为原文笔记'
       : mode === 'now'
-        ? '已保存并立即整理'
+        ? '已保存并开始整理'
         : `已保存原文（${res.bufferSecondsLeft} 秒后自动整理）`
     succeeded = true
   } catch (error) {
@@ -276,7 +279,7 @@ async function closeCapture(ignoreDraft = false) {
     return
   }
   if (composing.value && !ignoreDraft) {
-    windowError.value = { safeMessage: '请先完成组词，或忽略当前输入强制关闭。' }
+    windowError.value = { safeMessage: '请先选完当前拼音词组，或放弃本次输入直接关闭。' }
     return
   }
   closing.value = true
@@ -312,7 +315,7 @@ function handleWindowKey(event: KeyboardEvent) {
   // Pass-through special case: Ctrl+Enter / Ctrl+Shift+Enter submit even when completion popup is open.
   if (event.ctrlKey && !event.altKey && !event.metaKey && event.key === 'Enter') {
     event.preventDefault()
-    void commitWithMode(event.shiftKey ? 'now' : 'queue')
+    void commitWithMode(event.shiftKey ? 'now' : defaultCaptureMode.value)
     return
   }
 
@@ -346,7 +349,7 @@ function handleWindowKey(event: KeyboardEvent) {
       <div class="capture-identity">
         <span class="pill accent">随手记</span>
         <span style="font-size:11.5px;color:var(--muted);">
-          存为本地 Markdown 原文（<span class="mono">{{ captureFolderLabel }}</span>）
+          保存到本地文件夹（<span class="mono">{{ captureFolderLabel }}</span>）
         </span>
       </div>
       <div class="capture-drag" aria-hidden="true" @mousedown.left="dragWindow" />
@@ -360,7 +363,7 @@ function handleWindowKey(event: KeyboardEvent) {
       >&times;</button>
     </header>
 
-    <form v-if="workspace && !opening" class="capture-form" @submit.prevent="commitWithMode('queue')">
+    <form v-if="workspace && !opening" class="capture-form" @submit.prevent="commitWithMode(defaultCaptureMode)">
       <div class="capture-content">
         <CaptureEditor
           ref="editor"
@@ -368,7 +371,7 @@ function handleWindowKey(event: KeyboardEvent) {
           :readonly="saving || closing"
           :wikilink-candidates="wikilinkCandidates"
           compact-tooltip
-          placeholder-text="记下想法，支持 Markdown 语法与输入 [[ 或 【【 关联已有知识页…"
+          placeholder-text="记下想法，支持 Markdown，输入 [[ 可关联已有笔记…"
           @composition-change="composing = $event"
           @blur="!draftError && !closing && !composing && flushDraftNow()"
           @ready="nextTick(focusCaptureEditor)"
@@ -376,7 +379,7 @@ function handleWindowKey(event: KeyboardEvent) {
 
         <div v-if="hasWriteError" class="hud-error-bar" role="alert">
           <div style="display:flex;flex-direction:column;gap:2px;">
-            <strong>写入磁盘失败：内容仅暂存内存（退出程序前有效），请先复制全文备份。</strong>
+            <strong>保存失败：请先点右侧「复制全文」备份，避免退出丢失。</strong>
             <span style="font-size:11.5px;color:var(--text-secondary);">
               {{ (saveError || draftError)?.safeMessage }}
             </span>
@@ -386,10 +389,10 @@ function handleWindowKey(event: KeyboardEvent) {
               复制全文
             </button>
             <button v-if="draftError" type="button" class="btn sm" :disabled="saving || closing" @click="flushDraftNow">
-              重试落盘
+              重新保存
             </button>
             <button type="button" class="btn sm" :disabled="saving || closing" @click="closeCapture(true)">
-              {{ exitRequested ? '忽略草稿并退出' : '暂存内存并收起' }}
+              {{ exitRequested ? '忽略草稿并退出' : '先收起窗口' }}
             </button>
           </div>
         </div>
@@ -442,7 +445,7 @@ function handleWindowKey(event: KeyboardEvent) {
             class="btn primary sm"
             :disabled="!canSave"
           >
-            {{ pendingCapture ? '重试保存' : '保存并整理' }} <kbd class="hud-kbd-inline">Ctrl+Enter</kbd>
+            {{ pendingCapture ? '重试保存' : (autoOrganize ? '保存并整理' : '保存原文') }} <kbd class="hud-kbd-inline">Ctrl+Enter</kbd>
           </button>
         </div>
       </footer>

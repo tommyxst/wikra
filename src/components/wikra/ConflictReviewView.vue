@@ -19,7 +19,6 @@ const emit = defineEmits<{
 const conditionText = ref('')
 const conditionInvalid = ref(false)
 const conditionInput = ref<HTMLInputElement>()
-const pageOverrides = ref<Record<string, 'follow' | 'incoming' | 'skip'>>({})
 
 interface AffectedPage {
   path: string
@@ -43,10 +42,10 @@ const affectedPages = computed<AffectedPage[]>(() => {
     })
   }
   push(c.currentPath, '主要关联知识页（当前结论来源）')
-  push(c.incomingPath, '关联新来源文档')
+  push(c.incomingPath, '新来源文档')
   for (const p of props.wikiPages) {
     if (p.pendingConflictCount > 0 && !seen.has(p.path)) {
-      push(p.path, '存在关联待确认冲突')
+      push(p.path, '也有待确认的分歧')
     }
   }
   return list
@@ -57,11 +56,6 @@ watch(
   () => {
     conditionText.value = props.conflict?.resolutionNote || ''
     conditionInvalid.value = false
-    const next: Record<string, 'follow' | 'incoming' | 'skip'> = {}
-    for (const ap of affectedPages.value) {
-      next[ap.path] = 'follow'
-    }
-    pageOverrides.value = next
   },
   { immediate: true },
 )
@@ -77,19 +71,12 @@ function handleResolve(status: Exclude<ConflictStatus, 'open'>) {
   }
   conditionInvalid.value = false
 
-  const customNotes = affectedPages.value
-    .filter((ap) => pageOverrides.value[ap.path] && pageOverrides.value[ap.path] !== 'follow')
-    .map((ap) => `${ap.title}:${pageOverrides.value[ap.path] === 'skip' ? '先不改这篇' : '直接采用新说法'}`)
-  const noteParts = [trimmed, customNotes.length ? `单页策略：${customNotes.join('；')}` : ''].filter(Boolean)
-
   const wikiPathSet = new Set(props.wikiPages.map((p) => p.path))
-  const targetPage = affectedPages.value.find(
-    (ap) => pageOverrides.value[ap.path] !== 'skip' && wikiPathSet.has(ap.path),
-  )?.path
+  const targetPage = affectedPages.value.find((ap) => wikiPathSet.has(ap.path))?.path
   emit('resolve', {
     id: c.id,
     status,
-    resolutionNote: noteParts.join(' · ') || undefined,
+    resolutionNote: trimmed || undefined,
     wikiTarget: targetPage || undefined,
   })
 }
@@ -148,7 +135,7 @@ function handleResolve(status: Exclude<ConflictStatus, 'open'>) {
 
       <section v-if="affectedPages.length > 0">
         <div class="kicker" style="margin-bottom:8px;">
-          涉及的 {{ affectedPages.length }} 篇文档（可单独跳过某篇，无需一刀切）
+          关联的 {{ affectedPages.length }} 篇文档
         </div>
         <div class="affected-pages">
           <div v-for="ap in affectedPages" :key="ap.path" class="affected-card">
@@ -159,21 +146,12 @@ function handleResolve(status: Exclude<ConflictStatus, 'open'>) {
               @click="emit('openWiki', ap.path)"
             >{{ ap.title }}</button>
             <span style="font-size:12px;color:var(--muted);">{{ ap.opLabel }}</span>
-            <select
-              v-model="pageOverrides[ap.path]"
-              :disabled="conflict.status !== 'open' || resolving"
-              :aria-label="`${ap.title} 处理方式`"
-            >
-              <option value="follow">按下方选择同步更新</option>
-              <option value="incoming">这篇直接采用新说法</option>
-              <option value="skip">先不改这篇</option>
-            </select>
           </div>
         </div>
       </section>
 
       <section class="decision-bar">
-        <div class="kicker">确认采用哪一种结论（随时可在「整理」页撤销）</div>
+        <div class="kicker">选择保留哪种说法（确认后会更新知识页，随时可在「整理」页撤销）</div>
         <template v-if="conflict.status === 'open'">
           <input
             ref="conditionInput"
@@ -181,12 +159,12 @@ function handleResolve(status: Exclude<ConflictStatus, 'open'>) {
             type="text"
             class="condition-input"
             :class="{ invalid: conditionInvalid }"
-            placeholder="选择「两个都保留」时，请写明各自适用情况（必填）…"
+            placeholder="选「两种都保留」时，请写明各自适用场景（必填）…"
             aria-label="适用条件说明"
             @input="conditionInvalid = false"
           >
           <p v-if="conditionInvalid" style="font-size:12px;color:var(--error);">
-            选择「两个都保留」时，必须写明两种结论各自的适用范围或边界条件。
+            选「两种都保留」时，请写明两种说法各自的适用情况。
           </p>
           <div style="display:flex;flex-wrap:wrap;gap:8px;">
             <button
@@ -194,19 +172,19 @@ function handleResolve(status: Exclude<ConflictStatus, 'open'>) {
               class="btn primary"
               :disabled="resolving"
               @click="handleResolve('keep_both')"
-            >两个都保留并写明适用范围（推荐）</button>
+            >两种都保留并写明适用场景（推荐）</button>
             <button
               type="button"
               class="btn"
               :disabled="resolving"
               @click="handleResolve('accept_incoming')"
-            >改用新结论（旧结论归档保留）</button>
+            >改用新说法</button>
             <button
               type="button"
               class="btn"
               :disabled="resolving"
               @click="handleResolve('keep_current')"
-            >维持旧结论</button>
+            >保留现有说法</button>
           </div>
         </template>
         <p v-else style="font-size:13px;color:var(--success);">

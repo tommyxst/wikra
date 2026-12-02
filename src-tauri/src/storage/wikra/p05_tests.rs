@@ -324,7 +324,7 @@ fn synthetic_outter_brain_binds_in_place_and_keeps_private_material_out_of_all_w
         1
     );
     let old_turn = storage
-        .prepare_chat_turn(None, "private-index-sentinel")
+        .prepare_chat_turn(None, "private-index-sentinel", None, false)
         .unwrap();
     assert_eq!(old_turn.citations[0].path, hidden);
     let old_chat = storage
@@ -426,6 +426,8 @@ fn synthetic_outter_brain_binds_in_place_and_keeps_private_material_out_of_all_w
         .prepare_chat_turn(
             Some(&old_chat.conversation.id),
             "private-conflict private-human-sentinel",
+            None,
+            false,
         )
         .unwrap();
     let prompt = json!(chat.model_messages("当前问题")).to_string();
@@ -662,7 +664,7 @@ fn fills_only_safe_metadata_preserves_exact_bytes_and_can_revert_each_page() {
         .unwrap();
     assert_eq!(result.updated_count, 2);
     let changeset = result.changeset.unwrap();
-    assert_eq!(changeset.trigger, "原位元信息补齐");
+    assert_eq!(changeset.trigger, "批量补全页面属性");
     assert_eq!(changeset.pages.len(), 2);
     assert_eq!(fs::read_to_string(dir.0.join(first)).unwrap(), planned);
     let filled_bare = format!("---\ntype: decision\ncreated: 2024-02-29\n---\n{bare}");
@@ -718,7 +720,7 @@ fn fills_only_safe_metadata_preserves_exact_bytes_and_can_revert_each_page() {
 }
 
 #[test]
-fn knowledge_graph_excludes_unlinked_and_human_only_noise_while_keeping_wiki_bridges() {
+fn orphan_wiki_pages_only_flags_unlinked_wiki_pages_not_human_notes() {
     let dir = TestDir::new();
     let mut cfg = VaultConfig::unbound("90-raw".into());
     cfg.wiki_roots = vec!["70-knowledge".into()];
@@ -760,38 +762,11 @@ fn knowledge_graph_excludes_unlinked_and_human_only_noise_while_keeping_wiki_bri
     );
 
     let storage = Storage::open(&dir.0, Path::new("90-raw"), STATE_DIR).unwrap();
-    let graph = storage.get_knowledge_graph(false).unwrap();
-    let has_node = |path: &str| graph.nodes.iter().find(|node| node.id == path);
-
-    assert_eq!(
-        has_node("70-knowledge/ConceptA.md").unwrap().zone,
-        Zone::Wiki
-    );
-    assert_eq!(
-        has_node("70-knowledge/ConceptB.md").unwrap().zone,
-        Zone::Wiki
-    );
-    let orphan = has_node("70-knowledge/OrphanWiki.md").unwrap();
-    assert_eq!(orphan.zone, Zone::Wiki);
-    assert!(orphan.is_orphan);
-
-    let linked_proj = has_node("20-projects/LinkedProj.md").unwrap();
-    assert_eq!(linked_proj.zone, Zone::Human);
-    assert_eq!(linked_proj.degree, 1);
-    assert!(!linked_proj.is_orphan);
-
-    let raw_clip = has_node("90-raw/Clip1.md").unwrap();
-    assert_eq!(raw_clip.zone, Zone::Raw);
-    assert_eq!(raw_clip.degree, 1);
-
-    assert!(has_node("20-projects/Meeting.md").is_none());
-    assert!(has_node("20-projects/ProjectReadme.md").is_none());
-    assert!(has_node("10-people/Alice.md").is_none());
-    assert!(
-        !graph
-            .edges
-            .iter()
-            .any(|edge| edge.from == "20-projects/Meeting.md"
-                && edge.to == "20-projects/ProjectReadme.md")
-    );
+    let orphans: Vec<_> = storage
+        .orphan_wiki_pages()
+        .unwrap()
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    assert_eq!(orphans, vec!["70-knowledge/OrphanWiki.md"]);
 }

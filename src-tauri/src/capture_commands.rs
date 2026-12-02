@@ -15,7 +15,7 @@ use crate::dto::{
     RecoveryErrorDto, SearchHitDto, SearchPageDto,
 };
 use crate::platform::ForegroundWindow;
-use crate::settings;
+use crate::settings::{self, AppSettings};
 use crate::storage::wikra::organize::CaptureMode;
 use crate::storage::{SearchReader, Storage, StorageError, WorkspaceStorage};
 use crate::workspace::{DEFAULT_CAPTURE_DIR, STANDARD_CAPTURE_DIR, STATE_DIR};
@@ -369,7 +369,7 @@ pub(crate) async fn list_wikilink_candidates(
         if !wikilink_window_allowed(&label, app.state::<DesktopWindows>().capture_active()) {
             return Err(AppError::invalid(
                 "wikilink",
-                "请在主窗口或活动的快捷窗口补全双链",
+                "请在主窗口或已打开的随手记窗口补全关联链接",
             ));
         }
         state
@@ -957,7 +957,7 @@ pub(crate) async fn commit_capture_v2(
     let preferences = settings::settings_path(&app)
         .and_then(|path| settings::read(&path))
         .unwrap_or_default();
-    let mode = CaptureMode::parse(&mode, preferences.buffer_seconds)?;
+    let mode = capture_commit_mode(&mode, &preferences)?;
     let (receipt, workspace) = with_draft_workspace(window, session, move |storage| {
         let record = storage.save_record_with_buffer(
             &request_id,
@@ -973,6 +973,13 @@ pub(crate) async fn commit_capture_v2(
         crate::wikra_commands::wake_buffer(&app, workspace, receipt.buffer_seconds_left);
     }
     Ok(receipt)
+}
+
+fn capture_commit_mode(mode: &str, preferences: &AppSettings) -> Result<CaptureMode, StorageError> {
+    if mode == "queue" && !preferences.auto_organize {
+        return Ok(CaptureMode::Only);
+    }
+    CaptureMode::parse(mode, preferences.buffer_seconds)
 }
 
 #[tauri::command]
@@ -994,6 +1001,33 @@ mod tests {
     use super::*;
     use crate::storage::tests::TestDir;
     use std::fs;
+
+    #[test]
+    fn capture_auto_organize_switch_skips_queue_but_honors_explicit_now() {
+        let directory = TestDir::new();
+        let mut storage =
+            Storage::open(&directory.0, Path::new(STANDARD_CAPTURE_DIR), STATE_DIR).unwrap();
+        let mut preferences = AppSettings::default();
+        preferences.auto_organize = false;
+        for (revision, mode, queued) in [(1, "queue", false), (2, "now", true)] {
+            storage
+                .save_draft(CAPTURE_DRAFT, revision, "待保存的随手记")
+                .unwrap();
+            let record = storage
+                .save_record_with_buffer(
+                    &format!("capture-{revision}"),
+                    CAPTURE_DRAFT,
+                    revision,
+                    "待保存的随手记",
+                    Some(capture_commit_mode(mode, &preferences).unwrap()),
+                )
+                .unwrap();
+            let receipt = storage.capture_receipt(record).unwrap();
+            assert_eq!(receipt.queued, queued);
+            assert!(directory.0.join(&receipt.path).is_file());
+        }
+        assert_eq!(storage.due_buffer_items().unwrap().len(), 1);
+    }
 
     #[test]
     fn wikilink_candidates_accept_main_and_active_capture_for_the_current_session() {

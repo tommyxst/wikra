@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { isTauri } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from '../../api/client'
 import { parseAppError, type UiError } from '../../api/errors'
 import ErrorNotice from '../ErrorNotice.vue'
@@ -19,7 +21,7 @@ import { matchesVaultPrefix, normalizeVaultRelPath, shortDate } from '../../util
 
 const props = defineProps<{
   session: string
-  mode: 'library' | 'raw' | 'inbox' | 'organize' | 'review' | 'graph'
+  mode: 'overview' | 'library' | 'raw' | 'inbox' | 'organize' | 'review'
   activeTab: 'info' | 'chat'
   activeDoc: DocumentDetail | null
   activeInbox: InboxItemDetail | null
@@ -49,8 +51,8 @@ const emit = defineEmits<{
   toast: [message: string]
 }>()
 
-const inGraph = computed(() => props.mode === 'graph')
-const infoLabel = computed(() => (props.mode === 'inbox' ? '导读与重点' : '文档信息'))
+const inOverview = computed(() => props.mode === 'overview')
+const infoLabel = computed(() => (props.mode === 'inbox' ? '内容预览与重点' : '文档信息'))
 const isHumanDoc = computed(() => props.activeDoc?.zone === 'human')
 const isWikiDoc = computed(() => props.activeDoc?.zone === 'wiki')
 
@@ -77,9 +79,46 @@ const messages = ref<ChatMessage[]>([])
 const chatInput = ref('')
 const includeOneHop = ref(false)
 const sendingChat = ref(false)
+const streamingText = ref('')
 const chatError = ref<UiError | null>(null)
 const savedMessageIds = ref<Record<string, boolean>>({})
 const savingAnswerId = ref('')
+const savePromptMsgId = ref('')
+const saveTitleDraft = ref('')
+const chatUnlisteners: (() => void)[] = []
+let chatDisposed = false
+
+onMounted(async () => {
+  if (!isTauri()) return
+  const win = getCurrentWindow()
+  try {
+    const u1 = await win.listen<{ conversationId?: string; delta?: string }>('chat-chunk', ({ payload }) => {
+      if (!sendingChat.value || !payload?.delta) return
+      if (activeConversationId.value && payload.conversationId && payload.conversationId !== activeConversationId.value) {
+        return
+      }
+      streamingText.value += payload.delta
+    })
+    if (chatDisposed) u1()
+    else chatUnlisteners.push(u1)
+
+    const u2 = await win.listen<{ conversationId?: string }>('chat-done', ({ payload }) => {
+      if (activeConversationId.value && payload?.conversationId && payload.conversationId !== activeConversationId.value) {
+        return
+      }
+      streamingText.value = ''
+    })
+    if (chatDisposed) u2()
+    else chatUnlisteners.push(u2)
+  } catch {
+    // Ignore listener setup failures in non-desktop preview environments.
+  }
+})
+
+onUnmounted(() => {
+  chatDisposed = true
+  for (const unlisten of chatUnlisteners.splice(0)) unlisten()
+})
 
 async function loadConversations() {
   if (!props.session) return
@@ -116,20 +155,24 @@ async function sendMessage(overrideText?: string) {
   const raw = (overrideText ?? chatInput.value).trim()
   if (!raw || !props.session || sendingChat.value) return
   sendingChat.value = true
+  streamingText.value = ''
   chatError.value = null
 
-  let prompt = raw
-  if (!overrideText && props.activeDoc && props.activeDoc.zone !== 'human') {
-    const scopeHint = includeOneHop.value
-      ? `（请结合《${props.activeDoc.title}》及其关联知识页回答）`
-      : `（当前阅读：《${props.activeDoc.title}》）`
-    prompt = `${raw}\n${scopeHint}`
-  }
+  const activePath = (!overrideText && props.activeDoc && props.activeDoc.zone !== 'human')
+    ? props.activeDoc.path
+    : undefined
+  const withNeighbors = Boolean(activePath && includeOneHop.value)
 
   if (!overrideText) chatInput.value = ''
 
   try {
-    const turn = await api.sendChatMessage(props.session, activeConversationId.value, prompt)
+    const turn = await api.sendChatMessage(
+      props.session,
+      activeConversationId.value,
+      raw,
+      activePath,
+      withNeighbors,
+    )
     activeConversationId.value = turn.conversation.id
     messages.value = [...messages.value, turn.userMessage, turn.assistantMessage]
     if (!conversations.value.some((c) => c.id === turn.conversation.id)) {
@@ -139,6 +182,7 @@ async function sendMessage(overrideText?: string) {
     chatError.value = parseAppError(err)
   } finally {
     sendingChat.value = false
+    streamingText.value = ''
   }
 }
 
@@ -149,13 +193,28 @@ function handleChatKeydown(e: KeyboardEvent) {
   }
 }
 
+function beginSaveAnswer(msg: ChatMessage) {
+  if (savedMessageIds.value[msg.id] || savingAnswerId.value) return
+  const convTitle = conversations.value.find((c) => c.id === activeConversationId.value)?.title || ''
+  saveTitleDraft.value = (convTitle || props.activeDoc?.title || '问答整理').trim().slice(0, 48)
+  savePromptMsgId.value = msg.id
+}
+
 async function saveAnswer(msg: ChatMessage) {
   if (!props.session || !activeConversationId.value || savingAnswerId.value) return
   savingAnswerId.value = msg.id
   chatError.value = null
+  const customTitle = saveTitleDraft.value.trim() || undefined
   try {
-    const doc = await api.saveAnswerToWiki(props.session, activeConversationId.value, msg.id)
+    const doc = await api.saveAnswerToWiki(
+      props.session,
+      activeConversationId.value,
+      msg.id,
+      undefined,
+      customTitle,
+    )
     savedMessageIds.value = { ...savedMessageIds.value, [msg.id]: true }
+    savePromptMsgId.value = ''
     emit('answerSaved', doc)
   } catch (err) {
     chatError.value = parseAppError(err)
@@ -187,7 +246,7 @@ function isRawCitationPath(path: string): boolean {
 
 function handleChatCitation(citation: CitationItem) {
   if (citation.kind !== 'local') {
-    emit('toast', `记忆引用：${citation.title}`)
+    emit('toast', `来自 OpenViking 记忆：${citation.title}（暂不支持展开详情）`)
     return
   }
   const matchedDocCit = props.activeDoc?.citations.find(
@@ -282,6 +341,9 @@ watch(
     activeConversationId.value = undefined
     messages.value = []
     savedMessageIds.value = {}
+    savePromptMsgId.value = ''
+    saveTitleDraft.value = ''
+    streamingText.value = ''
     void loadConversations()
   },
   { immediate: true },
@@ -318,32 +380,32 @@ watch(
   <aside class="right-pane" aria-label="右侧文档信息与 AI 问答栏">
     <div class="right-tabs" role="tablist">
       <button
-        v-if="!inGraph"
+        v-if="!inOverview"
         type="button"
         :class="{ active: activeTab === 'info' }"
         @click="emit('update:activeTab', 'info')"
       >{{ infoLabel }}</button>
       <button
         type="button"
-        :class="{ active: activeTab === 'chat' || inGraph }"
+        :class="{ active: activeTab === 'chat' || inOverview }"
         @click="emit('update:activeTab', 'chat')"
       >AI 问答</button>
     </div>
 
     <!-- Tab 1: Contextual Info (Wiki / Raw / Inbox) -->
-    <template v-if="activeTab === 'info' && !inGraph">
+    <template v-if="activeTab === 'info' && !inOverview">
       <!-- Inbox Info -->
       <div v-if="mode === 'inbox'" class="right-scroll">
         <template v-if="activeInbox">
           <div class="context-section">
-            <div class="kicker">AI 3 句话导读</div>
+            <div class="kicker">正文开头预览</div>
             <ul
               v-if="activeInbox.summaryPoints.length"
               style="margin:0;padding-left:16px;display:flex;flex-direction:column;gap:6px;font-size:12.5px;color:var(--text-secondary);line-height:1.6;"
             >
               <li v-for="(pt, idx) in activeInbox.summaryPoints" :key="idx">{{ pt }}</li>
             </ul>
-            <span v-else class="hint">暂无导读摘要。</span>
+            <span v-else class="hint">暂无正文预览。</span>
           </div>
 
           <div class="context-section">
@@ -378,7 +440,7 @@ watch(
             </button>
           </div>
         </template>
-        <p v-else class="hint">选择一篇文章后在此查看导读与已标重点。</p>
+        <p v-else class="hint">选择一篇文章后在此查看正文预览与已标重点。</p>
       </div>
 
       <!-- Raw File Info -->
@@ -418,11 +480,11 @@ watch(
         <template v-if="activeDoc">
           <div v-if="isHumanDoc" class="context-section">
             <div class="row-between">
-              <span class="kicker">目录角色</span>
-              <span class="pill">人工保留文档</span>
+              <span class="kicker">所在分类</span>
+              <span class="pill">个人自管笔记</span>
             </div>
             <p class="hint">
-              仅本地浏览与手动编辑，不参与 AI 自动整理、知识库体检或外部 Agent 只读共享。
+              由你手动维护，AI 不会自动改动，也不共享给外部工具。
             </p>
             <div class="mono hint" style="font-size:11px;word-break:break-all;">
               {{ activeDoc.path }}
@@ -510,7 +572,7 @@ watch(
       <template v-if="chatMode === 'review' && teachbackPagePath">
         <div class="right-scroll">
           <div style="display:flex;justify-content:space-between;align-items:center;">
-            <span class="pill accent">让我讲一遍 · 遮蔽复述中</span>
+            <span class="pill accent">让我讲一遍 · 已遮住正文</span>
             <button type="button" class="btn quiet xs" @click="emit('exitTeachback')">结束</button>
           </div>
 
@@ -539,8 +601,8 @@ watch(
                 type="button"
                 class="btn sm"
                 :class="{ primary: teachbackRating === 'again' }"
-                @click="teachbackRating = 'again'; emit('toast', '已记下，过几天提醒你再看')"
-              >过几天再看</button>
+                @click="teachbackRating = 'again'; emit('toast', '已结束本次自测，随时可回来再练')"
+              >还不太熟</button>
               <button
                 type="button"
                 class="btn sm"
@@ -608,17 +670,17 @@ watch(
 
           <div v-if="activeDoc" class="chat-scope-bar">
             <template v-if="isHumanDoc">
-              <span class="pill">当前浏览人工文档 · 问答仅检索知识页与原文</span>
+              <span class="pill">当前为个人自管笔记 · 问答仅检索知识页与原文</span>
             </template>
             <template v-else>
-              <span class="scope-chip">当前页：{{ activeDoc.title.slice(0, 12) }}</span>
+              <span class="scope-chip">结合当前页：{{ activeDoc.title.slice(0, 12) }}</span>
               <button
                 type="button"
                 class="scope-chip"
                 :class="{ add: !includeOneHop }"
                 @click="includeOneHop = !includeOneHop"
               >
-                {{ includeOneHop ? '已含关联笔记 ×' : '+ 加入关联笔记' }}
+                {{ includeOneHop ? '已包含关联页 ×' : '+ 包含关联页' }}
               </button>
             </template>
           </div>
@@ -648,12 +710,41 @@ watch(
                 @cite="handleChatCitation"
               />
               <div v-if="m.notice" class="hint">{{ m.notice }}</div>
-              <div style="display:flex;gap:6px;padding-top:6px;border-top:1px solid var(--line-subtle);">
+              <div
+                v-if="savePromptMsgId === m.id && !savedMessageIds[m.id]"
+                style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px solid var(--line-subtle);"
+              >
+                <input
+                  v-model="saveTitleDraft"
+                  type="text"
+                  class="condition-input"
+                  style="padding:5px 8px;font-size:12px;"
+                  placeholder="输入新知识页标题…"
+                  :disabled="savingAnswerId === m.id"
+                  @keydown.enter.prevent="saveAnswer(m)"
+                  @keydown.esc.prevent="savePromptMsgId = ''"
+                >
+                <div style="display:flex;gap:6px;">
+                  <button
+                    type="button"
+                    class="btn primary sm"
+                    :disabled="savingAnswerId === m.id"
+                    @click="saveAnswer(m)"
+                  >{{ savingAnswerId === m.id ? '正在保存…' : '确认保存' }}</button>
+                  <button
+                    type="button"
+                    class="btn quiet sm"
+                    :disabled="savingAnswerId === m.id"
+                    @click="savePromptMsgId = ''"
+                  >取消</button>
+                </div>
+              </div>
+              <div v-else style="display:flex;gap:6px;padding-top:6px;border-top:1px solid var(--line-subtle);">
                 <button
                   type="button"
                   class="btn sm"
                   :disabled="Boolean(savedMessageIds[m.id]) || savingAnswerId === m.id"
-                  @click="saveAnswer(m)"
+                  @click="beginSaveAnswer(m)"
                 >
                   {{ savedMessageIds[m.id] ? '已存进知识库' : savingAnswerId === m.id ? '正在保存…' : '存成知识页' }}
                 </button>
@@ -663,7 +754,16 @@ watch(
           </div>
 
           <div v-if="sendingChat" class="chat-msg">
-            <span class="chat-layer-tag">AI 正在检索并组织回答…</span>
+            <span class="chat-layer-tag">
+              {{ streamingText ? '正在生成回答…' : 'AI 正在检索并组织回答…' }}
+            </span>
+            <MarkdownPreview
+              v-if="streamingText"
+              :source="streamingText"
+              :session="session"
+              compact
+              hide-frontmatter
+            />
           </div>
         </div>
 

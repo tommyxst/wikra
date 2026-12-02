@@ -32,52 +32,35 @@ fn unavailable_address() -> tauri::Url {
 }
 
 #[test]
-fn edited_capture_runs_organize_and_both_sync_lanes_on_the_new_body() {
+fn edited_capture_syncs_both_lanes_with_the_new_body() {
     let dir = TestDir::new();
     let mut storage = Storage::open(&dir.0, Path::new("."), ".state").unwrap();
-    let versions = [
-        ("原始笔记", "原始整理摘要", "核对旧资料"),
-        ("修改后的笔记", "新版整理摘要", "跟进新资料"),
-    ];
+    let versions = [("原始笔记", "核对旧资料"), ("修改后的笔记", "跟进新资料")];
     let mut calls = 0;
-    let (url, server) = mock_http(12, move |request| {
-        let (title, summary, task) = versions[calls / 6];
+    let (url, server) = mock_http(8, move |request| {
+        let (title, task) = versions[calls / 4];
         let expected = [
             "/api/v1/content/write",
-            "/api/v1/search/search",
-            "/v1/chat/completions",
             "/api/v1/sessions",
             "/api/v1/sessions/isolated/messages",
             "/api/v1/sessions/isolated/commit",
         ];
-        assert_eq!(request.target, expected[calls % 6]);
+        assert_eq!(request.target, expected[calls % 4]);
         calls += 1;
         let body = request.body.unwrap();
         let result = match request.target.as_str() {
             "/api/v1/content/write" => {
                 let content = body["content"].as_str().unwrap();
                 assert!(content.contains(title) && content.contains("同日相邻随手记"));
-                if calls > 6 {
+                if calls > 4 {
                     assert!(!content.contains("原始笔记"));
                 }
                 json!({"uri": body["uri"]})
             }
-            "/api/v1/search/search" => json!({"memories": []}),
-            "/v1/chat/completions" => {
-                let input = body["messages"][1]["content"].as_str().unwrap();
-                assert!(input.contains(title) && input.contains(task));
-                let organized = json!({"summary": summary, "tasks": [{"text": task, "line": 2}]});
-                return (
-                    200,
-                    json!({"choices":[{"message":{"content": organized.to_string()}, "finish_reason":"stop"}]}),
-                );
-            }
             "/api/v1/sessions" => json!({"session_id": "isolated"}),
             "/api/v1/sessions/isolated/messages" => {
                 let content = body["content"].as_str().unwrap();
-                assert!(
-                    content.contains(title) && content.contains(summary) && content.contains(task)
-                );
+                assert!(content.contains(title) && content.contains(task));
                 json!({})
             }
             _ => json!({"task_id": "fixture-task"}),
@@ -85,18 +68,15 @@ fn edited_capture_runs_organize_and_both_sync_lanes_on_the_new_body() {
         (200, json!({"status": "ok", "result": result}))
     });
     configure_memory(&storage, url.as_str());
-    storage
-        .set_model_config(url.as_str().into(), "fixture".into(), true)
-        .unwrap();
     let prefs = AppSettings::default();
-    let (old_title, old_summary, old_task) = versions[0];
+    let (old_title, old_task) = versions[0];
     let first = save_fixture(&mut storage, 1, &format!("{old_title}\n- [ ] {old_task}"));
     let adjacent = save_fixture(&mut storage, 2, "同日相邻随手记");
     assert!(queue_saved_note(&mut storage, &first.record_id, &prefs));
-    for organized in [false, true, false] {
+    for _ in 0..2 {
         assert_eq!(
-            run_background_job(&mut storage, true, |_| {}).unwrap(),
-            Some((first.record_id.clone(), organized))
+            run_background_job(&mut storage).unwrap(),
+            Some(first.record_id.clone())
         );
     }
     let detail = storage.get_note_detail(&first.record_id).unwrap();
@@ -109,12 +89,8 @@ fn edited_capture_runs_organize_and_both_sync_lanes_on_the_new_body() {
             .ov_resource_status,
         "synced"
     );
-    assert_eq!(detail.organize.as_ref().unwrap().summary, old_summary);
 
-    assert!(storage.enqueue_organize_job(&first.record_id).unwrap());
-    let running = storage.next_background_job(None).unwrap().unwrap();
-    let old_input = storage.prepare_organize_job(&running).unwrap();
-    let (new_title, new_summary, new_task) = versions[1];
+    let (new_title, new_task) = versions[1];
     let (updated, wake) = update_note_and_queue(
         &mut storage,
         &detail.locator,
@@ -127,12 +103,8 @@ fn edited_capture_runs_organize_and_both_sync_lanes_on_the_new_body() {
     assert!(wake);
     assert_eq!(updated.locator, detail.locator);
     assert_eq!(updated.title, new_title);
-    assert_eq!(updated.organize_status, "queued");
     assert_eq!(updated.ov_resource_status, "pending");
     assert_eq!(updated.ov_memory_status, "pending");
-    let old_result = updated.organize.unwrap();
-    assert!(old_result.source_changed);
-    assert_eq!(old_result.summary, old_summary);
     assert_eq!(
         storage
             .get_note_detail(&adjacent.record_id)
@@ -140,35 +112,18 @@ fn edited_capture_runs_organize_and_both_sync_lanes_on_the_new_body() {
             .ov_resource_status,
         "pending"
     );
-
-    storage
-        .complete_organize_job(&old_input, Ok(json!({"summary": "在途任务返回的旧摘要"})))
-        .unwrap();
-    let pending = storage.get_note_detail(&detail.locator).unwrap();
-    assert_eq!(pending.organize_status, "queued");
-    assert!(pending.organize.unwrap().source_changed);
-
-    for organized in [false, true, false] {
+    for _ in 0..2 {
         assert_eq!(
-            run_background_job(&mut storage, true, |_| {}).unwrap(),
-            Some((first.record_id.clone(), organized))
+            run_background_job(&mut storage).unwrap(),
+            Some(first.record_id.clone())
         );
     }
-    assert!(
-        run_background_job(&mut storage, true, |_| {})
-            .unwrap()
-            .is_none()
-    );
+    assert!(run_background_job(&mut storage).unwrap().is_none());
     server.join().unwrap();
     let done = storage.get_note_detail(&detail.locator).unwrap();
-    assert_eq!(done.organize_status, "done");
+    assert!(done.organize.is_none());
     assert_eq!(done.ov_resource_status, "synced");
     assert_eq!(done.ov_memory_status, "synced");
-    let organized = done.organize.unwrap();
-    assert!(!organized.source_changed);
-    assert_eq!(organized.summary, new_summary);
-    assert_eq!(organized.tasks.len(), 1);
-    assert_eq!(organized.tasks[0].text, new_task);
 }
 
 #[test]
@@ -319,17 +274,13 @@ fn wiki_edit_without_reorganize_only_syncs_an_existing_note() {
 }
 
 #[test]
-fn r3_syncs_daily_file_before_organize_and_memory_and_retries_after_disconnect() {
+fn r3_syncs_daily_file_and_historical_results_while_skipping_legacy_organize() {
     let dir = TestDir::new();
     let mut storage = Storage::open(&dir.0, Path::new("."), ".state").unwrap();
     let mut call = 0;
-    let (url, server) = mock_http(11, move |request| {
+    let (url, server) = mock_http(7, move |request| {
         let expected = [
             "/api/v1/content/write",
-            "/api/v1/search/search",
-            "/v1/chat/completions",
-            "/api/v1/search/search",
-            "/v1/chat/completions",
             "/api/v1/sessions",
             "/api/v1/sessions/isolated/messages",
             "/api/v1/sessions/isolated/commit",
@@ -347,25 +298,15 @@ fn r3_syncs_daily_file_before_organize_and_memory_and_retries_after_disconnect()
                 assert!(body["uri"].as_str().unwrap().contains("/r3-test/daily/"));
                 json!({"uri": body["uri"]})
             }
-            "/api/v1/search/search" => {
-                assert_eq!(body["limit"], 3);
-                json!({"memories": [{"uri": HISTORY_URI, "content": "Quartz 测试历史", "score": 0.91}]})
-            }
-            "/v1/chat/completions" => {
-                let input = body["messages"][1]["content"].as_str().unwrap();
-                assert!(input.contains(HISTORY_URI));
-                let organized = json!({"summary":"来自整理", "decisions":["保留原方案"], "tasks":[{"text":"检查回环端点"}]});
-                return (
-                    200,
-                    json!({"choices":[{"message":{"content":organized.to_string()},"finish_reason":"stop"}]}),
-                );
-            }
             "/api/v1/sessions" => json!({"session_id":"isolated"}),
             "/api/v1/sessions/isolated/messages" => {
                 let content = body["content"].as_str().unwrap();
-                assert!(content.contains("## 摘要\n来自整理"));
-                assert!(content.contains("## 决定\n- 保留原方案"));
-                assert!(content.contains("## 待办\n- [ ] 检查回环端点"));
+                if call == 3 {
+                    assert!(content.contains("合成第一条"));
+                    assert!(content.contains("## 摘要\n来自历史整理"));
+                } else {
+                    assert!(content.contains("合成第二条"));
+                }
                 json!({})
             }
             _ => json!({"task_id":"fixture-task"}),
@@ -378,60 +319,43 @@ fn r3_syncs_daily_file_before_organize_and_memory_and_retries_after_disconnect()
         .unwrap();
     let prefs = AppSettings::default();
     let first = save_fixture(&mut storage, 1, "合成第一条");
+    assert!(storage.enqueue_organize_job(&first.record_id).unwrap());
+    let historical_job = storage.next_legacy_organize_job().unwrap().unwrap();
+    let historical_input = storage.prepare_organize_job(&historical_job).unwrap();
+    storage
+        .complete_organize_job(&historical_input, Ok(json!({"summary":"来自历史整理"})))
+        .unwrap();
     assert!(queue_saved_note(&mut storage, &first.record_id, &prefs));
     let second = save_fixture(&mut storage, 2, "合成第二条");
+    assert!(storage.enqueue_organize_job(&second.record_id).unwrap());
     assert!(queue_saved_note(&mut storage, &second.record_id, &prefs));
     assert_eq!(first.relative_path, second.relative_path);
-    for _ in 0..5 {
-        assert!(
-            run_background_job(&mut storage, true, |_| {})
-                .unwrap()
-                .is_some()
-        );
+    for _ in 0..3 {
+        assert!(run_background_job(&mut storage).unwrap().is_some());
     }
-    assert!(
-        run_background_job(&mut storage, true, |_| {})
-            .unwrap()
-            .is_none()
-    );
+    assert!(run_background_job(&mut storage).unwrap().is_none());
     for id in [&first.record_id, &second.record_id] {
         let detail = storage.get_note_detail(id).unwrap();
-        assert_eq!(detail.organize_status, "done");
         assert_eq!(detail.ov_resource_status, "synced");
         assert_eq!(detail.ov_memory_status, "synced");
     }
     server.join().unwrap();
+    assert_eq!(
+        storage
+            .get_note_detail(&second.record_id)
+            .unwrap()
+            .organize_status,
+        "queued"
+    );
 
-    let (model, model_server) = mock_http(1, |request| {
-        let body = request.body.unwrap();
-        assert!(
-            !body["messages"][1]["content"]
-                .as_str()
-                .unwrap()
-                .contains(HISTORY_URI)
-        );
-        (
-            200,
-            json!({"choices":[{"message":{"content":"{\"summary\":\"离线时仍完成本地整理\"}"},"finish_reason":"stop"}]}),
-        )
-    });
-    storage
-        .set_model_config(model.as_str().into(), "fixture".into(), true)
-        .unwrap();
     configure_memory(&storage, unavailable_address().as_str());
     let third = save_fixture(&mut storage, 3, "断连期间保存");
     assert!(queue_saved_note(&mut storage, &third.record_id, &prefs));
     assert!(dir.0.join(&third.relative_path).is_file());
-    for _ in 0..3 {
-        assert!(
-            run_background_job(&mut storage, true, |_| {})
-                .unwrap()
-                .is_some()
-        );
+    for _ in 0..2 {
+        assert!(run_background_job(&mut storage).unwrap().is_some());
     }
-    model_server.join().unwrap();
     let failed = storage.get_note_detail(&third.record_id).unwrap();
-    assert_eq!(failed.organize_status, "done");
     assert_eq!(failed.ov_resource_status, "failed");
     assert_eq!(failed.ov_memory_status, "failed");
     assert!(failed.ov_error.is_some());
@@ -464,11 +388,7 @@ fn r3_syncs_daily_file_before_organize_and_memory_and_retries_after_disconnect()
         0
     );
     for _ in 0..2 {
-        assert!(
-            run_background_job(&mut storage, true, |_| {})
-                .unwrap()
-                .is_some()
-        );
+        assert!(run_background_job(&mut storage).unwrap().is_some());
     }
     restored_server.join().unwrap();
     let retried = storage.get_note_detail(&third.record_id).unwrap();
@@ -531,17 +451,17 @@ fn r3_repushes_the_current_daily_file_after_a_checkbox_changes() {
                 }
             };
             assert_eq!(storage.enqueue_memory_sync(&config, None, true)?, 1);
-            assert!(run_background_job(storage, true, |_| {})?.is_some());
+            assert!(run_background_job(storage)?.is_some());
             assert_status(storage, "synced");
 
             assert!(storage.toggle_task(&locator, "line:1", "- [ ] 回环待办", true)?);
             assert_status(storage, "pending");
             assert_eq!(storage.enqueue_memory_sync(&config, None, true)?, 1);
-            assert!(run_background_job(storage, true, |_| {})?.is_some());
+            assert!(run_background_job(storage)?.is_some());
             assert_status(storage, "pending");
 
             assert_eq!(storage.enqueue_memory_sync(&config, None, true)?, 1);
-            assert!(run_background_job(storage, true, |_| {})?.is_some());
+            assert!(run_background_job(storage)?.is_some());
             assert_status(storage, "synced");
             assert_eq!(storage.enqueue_memory_sync(&config, None, true)?, 0);
             server.join().unwrap();
@@ -636,7 +556,9 @@ fn r3_combines_deduplicates_and_streams_citations_and_falls_back_to_local() {
     ] {
         let config = MemoryConfig::new(address.as_str(), "r3-test", enabled, true, true).unwrap();
         storage.save_service_config("memory", &config, "").unwrap();
-        let mut prepared = storage.prepare_chat_turn(None, question).unwrap();
+        let mut prepared = storage
+            .prepare_chat_turn(None, question, None, false)
+            .unwrap();
         prepared.add_openviking_recall(recall_openviking(
             enabled_memory_provider(&storage),
             question,

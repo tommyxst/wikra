@@ -23,7 +23,7 @@ const filtered = computed(() =>
 )
 
 function statusPill(item: InboxItemSummary): { label: string; cls: string } {
-  if (item.fetchStatus === 'stub') return { label: '待补全', cls: 'warning' }
+  if (item.fetchStatus === 'stub') return { label: '待贴正文', cls: 'warning' }
   if (item.state === 'compiled') return { label: '已提炼', cls: 'success' }
   if (item.state === 'archived') return { label: '已存档', cls: '' }
   if (item.state === 'reading') return { label: '阅读中', cls: 'accent' }

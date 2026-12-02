@@ -317,7 +317,7 @@ const wikiRootTree = computed<TreeFolderNode>(() => {
       updatedAt: p.updatedAt,
       conflictCount: p.pendingConflictCount || 0,
       searchText: `${title}\n${normPath}\n${(p.tags || []).join(' ')}`.toLowerCase(),
-      tooltip: `${normPath}${zone === 'human' ? ' · 人工保留' : ''}${p.updatedAt ? ` · 更新于 ${dateLabel}` : ''}`,
+      tooltip: `${normPath}${zone === 'human' ? ' · 个人自管' : ''}${p.updatedAt ? ` · 更新于 ${dateLabel}` : ''}`,
     })
   }
   return root
@@ -882,7 +882,7 @@ function submitCreate() {
 
     <div v-if="isFiltering" class="tree-filter-status" role="status">
       <span>
-        {{ totalFilteredMatches > 0 ? `命中 ${totalFilteredMatches} 篇文档` : '无匹配的文件或目录' }}
+        {{ totalFilteredMatches > 0 ? `找到 ${totalFilteredMatches} 篇文档` : '无匹配的文件或目录' }}
       </span>
       <button type="button" class="btn quiet xs" @click="clearSearch">清空</button>
     </div>
@@ -929,12 +929,12 @@ function submitCreate() {
         <div v-if="isFiltering || sectionOpen.wiki" class="tree-list" role="group">
           <template v-if="filter === 'wiki' && effectiveWikiRoots.length === 0 && !loading">
             <div class="tree-empty-box">
-              <span class="hint">当前尚未配置知识目录</span>
+              <span class="hint">当前尚未设置知识页文件夹</span>
               <button
                 type="button"
                 class="btn active-toggle xs"
                 @click="emit('openVaultMapping')"
-              >去配置目录角色</button>
+              >去设置文件夹用途</button>
             </div>
           </template>
 
@@ -961,8 +961,8 @@ function submitCreate() {
                 <UiIcon :name="row.expanded ? 'chevronDown' : 'chevronRight'" size="sm" class="tree-chevron" />
                 <UiIcon :name="row.expanded ? 'folderOpen' : 'folder'" size="sm" class="tree-node-icon folder" />
                 <span class="tree-label">{{ row.name }}</span>
-                <span v-if="row.showHumanTag" class="tree-tag-human" title="人工保留目录：仅本地浏览，AI 不改写">人工</span>
-                <span v-if="row.conflictCount > 0" class="tree-conflict-dot" :title="`包含 ${row.conflictCount} 处待确认冲突`" />
+                <span v-if="row.showHumanTag" class="tree-tag-human" title="个人自管文件夹：由你手动维护，AI 不会自动改动">个人</span>
+                <span v-if="row.conflictCount > 0" class="tree-conflict-dot" :title="`包含 ${row.conflictCount} 处待确认分歧`" />
                 <span class="tree-count">{{ row.fileCount }}</span>
               </button>
 
@@ -987,8 +987,8 @@ function submitCreate() {
                 />
                 <UiIcon name="file" size="sm" class="tree-node-icon" />
                 <span class="tree-label">{{ row.title }}</span>
-                <span v-if="row.showHumanTag" class="tree-tag-human" title="人工保留文档：仅本地浏览，AI 不改写">人工</span>
-                <span v-if="row.conflictCount > 0" class="tree-badge-warn" title="存在待确认冲突">冲突</span>
+                <span v-if="row.showHumanTag" class="tree-tag-human" title="个人自管笔记：由你手动维护，AI 不会自动改动">个人</span>
+                <span v-if="row.conflictCount > 0" class="tree-badge-warn" title="存在待确认分歧">分歧</span>
               </button>
             </template>
 

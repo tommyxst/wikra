@@ -396,7 +396,7 @@ export function createWikilinkAutocomplete(options: WikilinkCompletionOptions): 
           const sub = document.createElement('span')
           sub.className = 'cm-wikilink-sub'
           if (item.matchedAlias) {
-            sub.textContent = `别名命中：${item.matchedAlias}`
+            sub.textContent = `别名：${item.matchedAlias}`
           } else {
             const folder = item.candidate.folder
             sub.textContent = folder ? `${folder.replace(/\/+$/, '')}/` : item.candidate.path

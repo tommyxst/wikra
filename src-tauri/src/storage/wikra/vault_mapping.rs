@@ -122,7 +122,7 @@ impl Storage {
                     STAGE,
                     None,
                     false,
-                    format!("路径的实际目录超出允许分区：{path}"),
+                    format!("这个路径指向所选文件夹范围之外：{path}"),
                     "",
                 ));
             }
@@ -132,7 +132,7 @@ impl Storage {
                 matches!(zone, Zone::Wiki | Zone::Human)
             })
         {
-            return Err(invalid(STAGE, "规则文件的实际路径超出允许分区"));
+            return Err(invalid(STAGE, "整理规则文件指向可读取的文件夹范围之外"));
         }
         let mut conflicts = BTreeSet::new();
         for path in registered_raw_paths(&tx)? {
@@ -156,7 +156,7 @@ impl Storage {
                 None,
                 false,
                 format!(
-                    "以下目录包含已登记原件，请保留为原料区：{}",
+                    "这些文件夹中已有保存的原文，请保留为原文文件夹：{}",
                     conflicts.into_iter().collect::<Vec<_>>().join("、")
                 ),
                 "",
@@ -238,7 +238,7 @@ impl Storage {
                 parent_dir(path),
                 "nested_schema_found",
                 "找到子目录规则文件",
-                "可将此文件绑定为编译规则",
+                "可将此文件用作整理规则",
                 vec![path.clone()],
             );
         }

@@ -7,6 +7,7 @@ use super::markdown::{Footnote, Markdown, match_quote, paragraph_slices};
 use super::*;
 
 const STAGE: &str = "wikra_document";
+pub(crate) const RAW_READ_NOT_ALLOWED: &str = "该原文所在文件夹未开启读取权限";
 
 struct Clip {
     id: String,
@@ -22,7 +23,7 @@ pub(crate) struct Document {
     pub zone: Zone,
     pub is_meta: bool,
     clip: Option<Clip>,
-    captured_at: Option<String>,
+    pub captured_at: Option<String>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
     pub pending_conflict_ids: Vec<String>,
@@ -473,7 +474,7 @@ impl Catalog {
             });
         response.verified = matched.is_some();
         if !allows(&response.raw_path) {
-            response.reason = Some("raw 未授权");
+            response.reason = Some(RAW_READ_NOT_ALLOWED);
         } else if let Some((index, quote)) = matched {
             let current = paragraphs[index];
             let start = quote.as_ptr() as usize - current.as_ptr() as usize;
@@ -881,144 +882,31 @@ impl Storage {
         edit.commit(tx, Some(&after), STAGE)
     }
 
-    pub(crate) fn get_knowledge_graph(
-        &self,
-        include_meta: bool,
-    ) -> Result<KnowledgeGraphDto, StorageError> {
+    pub(crate) fn orphan_wiki_pages(&self) -> Result<Vec<(String, String)>, StorageError> {
         let catalog = Catalog::load(self)?;
-        let mut edges = Vec::new();
-        let mut gaps = Vec::new();
-        let mut degree = vec![0; catalog.docs.len()];
-        let mut incoming = vec![HashSet::new(); catalog.docs.len()];
-        let mut evidence: HashMap<(usize, &str), BTreeSet<usize>> = HashMap::new();
-        let mut linked = HashSet::new();
-        let has_wiki_roots = !catalog.config.wiki_roots.is_empty();
-        let included = |doc: &Document| include_meta || !doc.meta();
-        let mut seen_edges = HashSet::new();
-        let mut seen_gaps = HashSet::new();
+        let mut degree = vec![0usize; catalog.docs.len()];
         for (from, doc) in catalog
             .docs
             .iter()
             .enumerate()
-            .filter(|(_, doc)| included(doc))
+            .filter(|(_, doc)| !doc.meta())
         {
-            for (reference, (to, kind, label, snippet)) in catalog.relations(doc).enumerate() {
+            for (to, _, _, _) in catalog.relations(doc) {
                 let target = &catalog.docs[to];
-                if from == to
-                    || !included(target)
-                    || doc.raw() && target.raw()
-                    || (has_wiki_roots && doc.zone != Zone::Wiki && target.zone != Zone::Wiki)
-                    || !seen_edges.insert((from, to, kind, label, snippet))
-                {
+                if from == to || target.meta() || (doc.raw() && target.raw()) {
                     continue;
                 }
                 degree[from] += 1;
                 degree[to] += 1;
-                if has_wiki_roots {
-                    if doc.knowledge_page() {
-                        incoming[to].insert(from);
-                        if kind == "citation" && target.raw() && !snippet.is_empty() {
-                            evidence.entry((to, snippet)).or_default().insert(from);
-                        }
-                    }
-                } else if !doc.raw() && !doc.meta() {
-                    incoming[to].insert(from);
-                }
-                if kind == "link" {
-                    linked.insert((from.min(to), from.max(to)));
-                }
-                edges.push(GraphEdgeDto {
-                    id: format!("{kind}:{}:{}:{reference}", doc.path, target.path),
-                    from: doc.path.clone(),
-                    to: target.path.clone(),
-                    kind,
-                    label: label.to_owned(),
-                    snippet: snippet.to_owned(),
-                });
-            }
-            if !doc.knowledge_page() {
-                continue;
-            }
-            for link in &doc.parsed.links {
-                if catalog
-                    .resolve_link(&doc.path, &link.target)
-                    .page()
-                    .is_none()
-                {
-                    let id = format!("missing:{}:{}", doc.path, link.target);
-                    if !seen_gaps.insert(id.clone()) {
-                        continue;
-                    }
-                    gaps.push(GraphGapDto {
-                        id,
-                        title: link.label.clone(),
-                        reason: format!("《{}》的双链找不到目标", doc.title),
-                        question: format!(
-                            "应为「{}」建立新知识页，还是链接到已有页面？",
-                            link.label
-                        ),
-                        from_path: doc.path.clone(),
-                        to_path: String::new(),
-                    });
-                }
             }
         }
-        let mut evidence: Vec<_> = evidence.into_iter().collect();
-        evidence.sort_unstable_by_key(|(source, _)| *source);
-        for ((source, _), pages) in evidence {
-            let pages: Vec<_> = pages.into_iter().collect();
-            for pair in pages.windows(2) {
-                if linked.contains(&(pair[0], pair[1])) {
-                    continue;
-                }
-                let (a, b) = (&catalog.docs[pair[0]], &catalog.docs[pair[1]]);
-                let id = format!("evidence:{}:{}", a.path, b.path);
-                if !seen_gaps.insert(id.clone()) {
-                    continue;
-                }
-                gaps.push(GraphGapDto {
-                    id,
-                    title: format!("{} · {}", a.title, b.title),
-                    reason: format!("两页都引用了《{}》的同一段原文", catalog.docs[source].title),
-                    question: format!("这份原文如何联系《{}》和《{}》的结论？", a.title, b.title),
-                    from_path: a.path.clone(),
-                    to_path: b.path.clone(),
-                });
-            }
-        }
-        let dismissed = self.dismissed_ids(false)?;
-        gaps.retain(|gap| !dismissed.contains(&gap.id));
-        let nodes = catalog
+        Ok(catalog
             .docs
-            .iter()
+            .into_iter()
             .enumerate()
-            .filter(|(id, doc)| {
-                included(doc)
-                    && if has_wiki_roots {
-                        doc.zone == Zone::Wiki || degree[*id] > 0
-                    } else {
-                        !doc.raw() || degree[*id] > 0
-                    }
-            })
-            .map(|(id, doc)| {
-                let eligible = if has_wiki_roots {
-                    doc.knowledge_page()
-                } else {
-                    !doc.raw() && !doc.meta()
-                };
-                GraphNodeDto {
-                    id: doc.path.clone(),
-                    title: doc.title.clone(),
-                    zone: doc.zone,
-                    folder: parent_dir(&doc.path).to_owned(),
-                    doc_type: doc.doc_type.clone(),
-                    degree: degree[id],
-                    is_hub: eligible && incoming[id].len() >= 3,
-                    is_orphan: eligible && degree[id] == 0,
-                }
-            })
-            .collect();
-        Ok(KnowledgeGraphDto { nodes, edges, gaps })
+            .filter(|(id, doc)| doc.knowledge_page() && degree[*id] == 0)
+            .map(|(_, doc)| (doc.path, doc.title))
+            .collect())
     }
 
     pub(crate) fn global_search(
@@ -1026,8 +914,8 @@ impl Storage {
         query: &str,
         limit: usize,
     ) -> Result<Vec<GlobalSearchHitDto>, StorageError> {
-        let query = query.trim().to_lowercase();
-        if query.is_empty() || limit == 0 {
+        let query = SearchQuery::new(query);
+        if query.terms.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
         let catalog = Catalog::load(self)?;
@@ -1039,16 +927,15 @@ impl Storage {
                 Zone::Raw => ("raw", raw_label(doc.is_clip())),
                 _ => continue,
             };
-            let title_match = doc.title.to_lowercase().contains(&query);
-            let excerpt = find_excerpt(&doc.body, &query);
-            if title_match || excerpt.is_some() {
+            if let Some(rank) = query.rank_document(doc, &doc.body) {
                 matches.push((
-                    if title_match { 0 } else { 2 },
+                    rank,
                     GlobalSearchHitDto {
                         kind,
                         kind_label,
                         title: doc.title.clone(),
-                        subtitle: excerpt.unwrap_or_else(|| doc.path.clone()),
+                        subtitle: find_excerpt_for_terms(&doc.body, &query)
+                            .unwrap_or_else(|| doc.path.clone()),
                         target_path: doc.path.clone(),
                         citation_id: None,
                     },
@@ -1056,19 +943,15 @@ impl Storage {
             }
             if doc.knowledge_page() {
                 for note in &doc.parsed.footnotes {
-                    if let Some(excerpt) = find_excerpt(&note.quote, &query).or_else(|| {
-                        note.label
-                            .to_lowercase()
-                            .contains(&query)
-                            .then(|| note.quote.clone())
-                    }) {
+                    if let Some(rank) = query.rank(&note.label, &[], &note.quote) {
                         matches.push((
-                            1,
+                            rank,
                             GlobalSearchHitDto {
                                 kind: "citation",
                                 kind_label: "原文引文",
                                 title: note.label.clone(),
-                                subtitle: excerpt,
+                                subtitle: find_excerpt_for_terms(&note.quote, &query)
+                                    .unwrap_or_else(|| note.quote.clone()),
                                 target_path: doc.path.clone(),
                                 citation_id: Some(format!("{}#{}", doc.path, note.ref_label)),
                             },
@@ -1077,7 +960,7 @@ impl Storage {
                 }
             }
         }
-        matches.sort_by_key(|(rank, _)| *rank);
+        matches.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
         Ok(matches
             .into_iter()
             .take(limit)
@@ -1189,9 +1072,134 @@ fn raw_label(clip: bool) -> &'static str {
     if clip { "收藏原文" } else { "随手笔记" }
 }
 
-pub(crate) fn find_excerpt(text: &str, lowercase_query: &str) -> Option<String> {
+pub(crate) struct SearchQuery {
+    phrase: String,
+    terms: Vec<String>,
+    expansions: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SearchRank {
+    exact: u8,
+    all_terms: bool,
+    matched_terms: usize,
+    matched_expansions: usize,
+    covered_chars: usize,
+    title_weight: usize,
+}
+
+impl SearchQuery {
+    pub(crate) fn new(query: &str) -> Self {
+        let phrase = query.trim().to_lowercase();
+        let mut terms = Vec::new();
+        let mut seen = BTreeSet::new();
+        for chunk in phrase.split(|ch: char| !ch.is_alphanumeric()) {
+            let mut start = 0;
+            let mut prev_cjk = None;
+            for (idx, ch) in chunk.char_indices() {
+                let cjk = is_cjk(ch);
+                if prev_cjk.is_some_and(|prev| prev != cjk) {
+                    let piece = &chunk[start..idx];
+                    if !piece.is_empty() && seen.insert(piece) {
+                        terms.push(piece.to_owned());
+                    }
+                    start = idx;
+                }
+                prev_cjk = Some(cjk);
+            }
+            let tail = &chunk[start..];
+            if !tail.is_empty() && seen.insert(tail) {
+                terms.push(tail.to_owned());
+            }
+        }
+        let mut expansions = Vec::new();
+        for term in &terms {
+            if term.chars().count() >= 4 && term.chars().all(is_cjk) {
+                for part in crate::storage::m2_answer::extract_query_terms(term, "") {
+                    if !seen.contains(part.as_str()) && !expansions.contains(&part) {
+                        expansions.push(part);
+                    }
+                }
+            }
+        }
+        Self {
+            phrase,
+            terms,
+            expansions,
+        }
+    }
+
+    pub(crate) fn rank_document(&self, doc: &Document, body: &str) -> Option<SearchRank> {
+        self.rank(&doc.title, doc.parsed.list("aliases"), body)
+    }
+
+    pub(crate) fn rank(&self, title: &str, aliases: &[String], body: &str) -> Option<SearchRank> {
+        if self.terms.is_empty() {
+            return None;
+        }
+        let title = title.to_lowercase();
+        let aliases: Vec<_> = aliases.iter().map(|alias| alias.to_lowercase()).collect();
+        let body = body.to_lowercase();
+        let field_weight = |term: &str| {
+            if title.contains(term) || aliases.iter().any(|alias| alias.contains(term)) {
+                3
+            } else if body.contains(term) {
+                1
+            } else {
+                0
+            }
+        };
+        let exact = if title == self.phrase || aliases.contains(&self.phrase) {
+            3
+        } else {
+            field_weight(&self.phrase).min(2) as u8
+        };
+        let mut matched_terms = 0;
+        let mut covered_chars = 0;
+        let mut title_weight = 0;
+        for term in &self.terms {
+            let weight = field_weight(term);
+            if weight > 0 {
+                matched_terms += 1;
+                covered_chars += term.chars().count();
+                title_weight += weight;
+            }
+        }
+        let all_terms = matched_terms == self.terms.len();
+        let mut matched_expansions = 0;
+        if !all_terms {
+            for term in &self.expansions {
+                let weight = field_weight(term);
+                if weight > 0 {
+                    matched_expansions += 1;
+                    covered_chars += term.chars().count();
+                    title_weight += weight;
+                }
+            }
+        }
+        (exact > 0 || matched_terms > 0 || matched_expansions > 0).then_some(SearchRank {
+            exact,
+            all_terms,
+            matched_terms,
+            covered_chars,
+            title_weight,
+            matched_expansions,
+        })
+    }
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(ch, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{323af}')
+}
+
+pub(crate) fn find_excerpt_for_terms(text: &str, query: &SearchQuery) -> Option<String> {
     let lowercase = text.to_lowercase();
-    let start = lowercase.find(lowercase_query)?;
+    let first_hit = |terms: &[String]| terms.iter().filter_map(|term| lowercase.find(term)).min();
+    let start = (!query.phrase.is_empty())
+        .then(|| lowercase.find(&query.phrase))
+        .flatten()
+        .or_else(|| first_hit(&query.terms))
+        .or_else(|| first_hit(&query.expansions))?;
     let position = lowercase[..start].chars().count();
     Some(
         text.chars()

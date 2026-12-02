@@ -131,6 +131,27 @@ impl WorkspaceStorage {
             && self.files.location_key(path).is_ok_and(|key| allowed(&key))
     }
 
+    fn allows_model_source_with_records(&self, conn: &Connection, path: &str) -> bool {
+        if self.allows_model_source(path) {
+            return true;
+        }
+        let loaded = self.vault.read().unwrap();
+        if !matches!(
+            loaded.status,
+            ConfigStatus::StandardDefault | ConfigStatus::Sidecar
+        ) {
+            return false;
+        }
+        let path = physical_path(path);
+        let Some(key) = (!loaded.config.is_excluded(path))
+            .then(|| self.files.location_key(path).ok())
+            .flatten()
+        else {
+            return false;
+        };
+        !loaded.config.is_excluded(&key) && is_capture(conn, &key)
+    }
+
     pub(crate) fn with_storage<T, E: From<StorageError>>(
         &self,
         action: impl FnOnce(&mut Storage) -> Result<T, E>,
@@ -383,24 +404,8 @@ impl Storage {
     }
 
     pub(crate) fn allows_model_source(&self, path: &str) -> bool {
-        if self.workspace.allows_model_source(path) {
-            return true;
-        }
-        let loaded = self.workspace.vault.read().unwrap();
-        if !matches!(
-            loaded.status,
-            ConfigStatus::StandardDefault | ConfigStatus::Sidecar
-        ) {
-            return false;
-        }
-        let path = physical_path(path);
-        let Some(key) = (!loaded.config.is_excluded(path))
-            .then(|| self.workspace.files.location_key(path).ok())
-            .flatten()
-        else {
-            return false;
-        };
-        !loaded.config.is_excluded(&key) && is_capture(&self.connection, &key)
+        self.workspace
+            .allows_model_source_with_records(&self.connection, path)
     }
 
     pub(crate) fn raw_dir(&self) -> String {

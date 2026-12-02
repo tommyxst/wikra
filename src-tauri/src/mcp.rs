@@ -8,7 +8,9 @@ use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::storage::wikra::documents::{Catalog, Document, find_excerpt, in_directory};
+use crate::storage::wikra::documents::{
+    Catalog, Document, RAW_READ_NOT_ALLOWED, SearchQuery, find_excerpt_for_terms, in_directory,
+};
 use crate::storage::wikra::organize::apply::index_block;
 use crate::storage::{APPLICATION_ID, SCHEMA_VERSION, physical_path};
 use crate::vault_config::{ConfigStatus, VaultConfig, Zone, load_parts, normalize_path};
@@ -220,11 +222,15 @@ impl Server {
             _ => return Err(ToolError::Params),
         };
         match response {
-            Ok((value, prefix)) => {
+            Ok((mut value, prefix)) => {
                 let text = format!(
                     "{prefix}{}",
                     serde_json::to_string_pretty(&value).expect("JSON value")
                 );
+                // Existing get_evidence clients match this value in structuredContent.
+                if name == "get_evidence" && value["reason"] == RAW_READ_NOT_ALLOWED {
+                    value["reason"] = json!("raw 未授权");
+                }
                 Ok(json!({"content":[{"type":"text","text":text}], "structuredContent":value}))
             }
             Err(ToolError::Params) => Err(ToolError::Params),
@@ -460,7 +466,7 @@ impl View<'_> {
             .map(normalize_path)
             .transpose()
             .map_err(|_| ToolError::Params)?;
-        let query = request.query.trim().to_lowercase();
+        let query = SearchQuery::new(&request.query);
         let mut hits = Vec::new();
         for doc in self
             .cache
@@ -479,31 +485,23 @@ impl View<'_> {
             {
                 continue;
             }
-            let title = doc.title.to_lowercase();
-            let best = title == query;
-            let title_match = title.contains(&query)
-                || doc
-                    .parsed
-                    .list("aliases")
-                    .iter()
-                    .any(|alias| alias.to_lowercase().contains(&query));
             let body = &doc.body[doc.parsed.content_start..];
-            let excerpt = find_excerpt(body, &query);
-            if title_match || excerpt.is_some() {
+            if let Some(rank) = query.rank_document(doc, body) {
+                let snippet = find_excerpt_for_terms(body, &query)
+                    .unwrap_or_else(|| body.trim().chars().take(160).collect());
                 hits.push((
-                    !best,
-                    !title_match,
+                    rank,
                     json!({"path":doc.path,"title":doc.title,"type":doc.doc_type,
-                    "snippet":excerpt.unwrap_or_else(|| body.trim().chars().take(160).collect()),
+                    "snippet":snippet,
                     "pendingConflictCount":self.pending(doc).len()}),
                 ));
             }
         }
-        hits.sort_by_key(|(exact, title, _)| (*exact, *title));
+        hits.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
         let hits: Vec<_> = hits
             .into_iter()
             .take(request.limit)
-            .map(|(_, _, hit)| hit)
+            .map(|(_, hit)| hit)
             .collect();
         Ok((
             json!({"hits":hits,"indexState":if self.db {"db"} else {"files_only"}}),
@@ -613,7 +611,7 @@ impl View<'_> {
         });
         let mut result = json!({"citationRef":reference,"rawPath":citation.raw_path,"quote":citation.quote,
             "verified":citation.verified,"context":if context.is_some() {"paragraph"} else {"quote"},"paragraph":context});
-        if let Some(reason @ ("raw 未授权" | "原文缺失")) = citation.reason {
+        if let Some(reason @ (RAW_READ_NOT_ALLOWED | "原文缺失")) = citation.reason {
             result["reason"] = json!(reason);
         }
         Ok((result, String::new()))
@@ -664,4 +662,100 @@ fn tools() -> Value {
         {"name":"get_evidence","description":"核验知识页短引并返回已授权的原文上下文","inputSchema":
          {"type":"object","properties":{"citationRef":{"type":"string"}},"required":["citationRef"],"additionalProperties":false}}
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{Storage, tests::TestDir};
+    use crate::workspace::{STANDARD_CAPTURE_DIR, STATE_DIR};
+
+    #[test]
+    fn evidence_explains_denied_context_while_preserving_the_protocol_reason() {
+        let dir = TestDir::new();
+        let mut storage =
+            Storage::open(&dir.0, Path::new(STANDARD_CAPTURE_DIR), STATE_DIR).unwrap();
+        storage.init_standard_vault().unwrap();
+        let raw = "raw/clips/private.md";
+        let page = "wiki/concepts/citation.md";
+        storage
+            .create_markdown_document(raw, "一行短引\n\n私密正文")
+            .unwrap();
+        storage
+            .create_markdown_document(
+                page,
+                &format!("# 来源\n\n[^s1]: [原话](<{raw}>) —— “一行短引”"),
+            )
+            .unwrap();
+        let result = Server::open(&dir.0)
+            .unwrap()
+            .call(&json!({
+                "name": "get_evidence", "arguments": {"citationRef": format!("{page}#s1")}
+            }))
+            .unwrap_or_else(|err| panic!("{}", err.message()));
+        assert_eq!(result["structuredContent"]["reason"], "raw 未授权");
+        let display = result["content"][0]["text"].as_str().unwrap();
+        assert!(display.contains(RAW_READ_NOT_ALLOWED));
+        assert!(!display.contains("私密正文"));
+    }
+
+    #[test]
+    fn multiword_search_ranks_phrase_full_and_partial_hits_with_or_without_db() {
+        let dir = TestDir::new();
+        let mut storage =
+            Storage::open(&dir.0, Path::new(STANDARD_CAPTURE_DIR), STATE_DIR).unwrap();
+        storage.init_standard_vault().unwrap();
+        let database = storage.workspace_handle().database_path().to_owned();
+        let pages = [
+            ("000-弱命中", "# sqlite\n"),
+            ("101-全文", "# 配置\n\nsqlite 采用 wal 模式来处理并发。"),
+            (
+                "102-含别名",
+                "---\naliases: [WAL]\n---\n# SQLite\n\n并发读取说明。",
+            ),
+            ("103-精确", "# 存储入门\n\n讨论 sqlite wal 并发。"),
+        ];
+        for (name, body) in pages {
+            storage
+                .create_markdown_document(&format!("wiki/concepts/{name}.md"), body)
+                .unwrap();
+        }
+        storage
+            .create_markdown_document("wiki/entities/outside.md", "# sqlite wal 并发")
+            .unwrap();
+        let mut server = Server::open(&dir.0).unwrap();
+        let search =
+            |server: &mut Server| {
+                server.call(&json!({"name":"search","arguments":{
+                "query":"sqlite wal 并发", "type":"concept", "folder":"wiki/concepts", "limit":4
+            }})).unwrap_or_else(|err| panic!("{}", err.message()))["structuredContent"].clone()
+            };
+        let check = |result: &Value, index_state| {
+            assert_eq!(result["indexState"], index_state);
+            assert_eq!(
+                result["hits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|hit| hit["path"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                [
+                    "wiki/concepts/103-精确.md",
+                    "wiki/concepts/102-含别名.md",
+                    "wiki/concepts/101-全文.md",
+                    "wiki/concepts/000-弱命中.md"
+                ],
+            );
+            assert!(
+                result["hits"][1]["snippet"]
+                    .as_str()
+                    .unwrap()
+                    .contains("并发读取说明")
+            );
+        };
+        check(&search(&mut server), "db");
+        drop(storage);
+        fs::remove_file(database).unwrap();
+        check(&search(&mut server), "files_only");
+    }
 }

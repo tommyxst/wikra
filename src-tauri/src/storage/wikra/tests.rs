@@ -888,60 +888,17 @@ fn graph_links_citations_gaps_dismissals_and_three_search_sources_are_real() {
         .create_markdown_document("outside.md", "# 光学信号（其他目录）")
         .unwrap();
 
-    let graph = storage.get_knowledge_graph(false).unwrap();
+    let orphans = storage.orphan_wiki_pages().unwrap();
+    assert!(orphans.iter().any(|(path, _)| path == "wiki/Orphan.md"));
     assert!(
-        graph
-            .nodes
+        !orphans
             .iter()
-            .any(|node| node.id == hub && node.is_hub && node.degree == 3)
+            .any(|(path, _)| path == hub || path == a || path == other)
     );
     assert!(
-        graph
-            .nodes
+        !orphans
             .iter()
-            .any(|node| node.id == "wiki/Orphan.md" && node.is_orphan)
-    );
-    assert!(
-        !graph
-            .nodes
-            .iter()
-            .any(|node| node.id == "wiki/index.md" || node.id == "wiki/log.md")
-    );
-    assert!(
-        storage
-            .get_knowledge_graph(true)
-            .unwrap()
-            .nodes
-            .iter()
-            .any(|node| node.id == "wiki/index.md")
-    );
-    assert!(
-        graph
-            .edges
-            .iter()
-            .any(|edge| edge.from == a && edge.to == hub && edge.kind == "link")
-    );
-    assert!(
-        graph
-            .edges
-            .iter()
-            .any(|edge| edge.from == a && edge.to == raw && edge.kind == "citation")
-    );
-    assert!(
-        graph
-            .gaps
-            .iter()
-            .any(|gap| gap.from_path == a && gap.to_path == other)
-    );
-    let missing = graph.gaps.iter().find(|gap| gap.title == "缺失页").unwrap();
-    storage.dismiss_graph_gap(&missing.id).unwrap();
-    assert!(
-        !storage
-            .get_knowledge_graph(false)
-            .unwrap()
-            .gaps
-            .iter()
-            .any(|gap| gap.id == missing.id)
+            .any(|(path, _)| path == "wiki/index.md" || path == "wiki/log.md")
     );
     let mut overview = storage.list_organize_overview().unwrap();
     let orphan = overview
@@ -1066,12 +1023,226 @@ fn enabled_model_receives_selected_evidence_and_generates_teachback() {
 }
 
 #[test]
-fn persists_one_chat_answer_with_its_evidence_and_keeps_protected_text() {
+fn global_search_and_uncompiled_inbox_rank_nonconsecutive_terms() {
+    let dir = TestDir::new();
+    let mut storage = standard_vault(&dir);
+    let weak = "wiki/concepts/000-仅SQLite.md";
+    let full = "wiki/concepts/SQLite配置.md";
+    let footnote = "wiki/entities/引用页.md";
+    for (path, body) in [
+        (weak, "# SQLite\n"),
+        (
+            full,
+            "---\naliases: [WAL]\n---\n# SQLite\n\n如何处理并发读取。",
+        ),
+        (
+            footnote,
+            "# 备忘\n\n[^s1]: [原话](<raw/reference.md>) —— “sqlite 打开 wal 即可处理并发”",
+        ),
+        ("wiki/index.md", "# SQLite WAL 并发"),
+    ] {
+        storage.create_markdown_document(path, body).unwrap();
+    }
+    let hits = storage.global_search("SQLite，WAL 并发", 10).unwrap();
+    let order = |path| hits.iter().position(|hit| hit.target_path == path).unwrap();
+    assert!(order(full) < order(weak));
+    assert!(hits[order(full)].subtitle.contains("并发读取"));
+    assert!(
+        hits.iter()
+            .any(|hit| hit.kind == "citation" && hit.target_path == footnote)
+    );
+    assert!(
+        storage
+            .global_search("如何并发读取", 8)
+            .unwrap()
+            .iter()
+            .any(|hit| hit.target_path == full)
+    );
+    assert!(
+        storage
+            .global_search("SQLite并发", 8)
+            .unwrap()
+            .iter()
+            .any(|hit| hit.target_path == full)
+    );
+    let clip = storage
+        .create_inbox_item(
+            prepare_clip(
+                "# SQLite\n\n如何用 WAL 拆分读写？\n\n控制并发读取。".into(),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let item = storage.inbox_item(&clip.summary.id).unwrap();
+    assert!(item.compile_summary.is_none() && item.paragraphs.iter().all(|p| !p.compiled));
+    assert_eq!(item.related_page_paths[0], full);
+    assert!(
+        item.related_page_paths
+            .iter()
+            .all(|path| path != "wiki/index.md")
+    );
+}
+
+#[test]
+fn chat_uses_current_page_and_both_link_directions_then_prefers_wiki() {
+    let dir = TestDir::new();
+    let mut storage = standard_vault(&dir);
+    let active = "wiki/concepts/阅读页.md";
+    let outbound = "wiki/concepts/出链.md";
+    let inbound = "wiki/concepts/反链.md";
+    let wiki = "wiki/concepts/整理结果.md";
+    let raw = "raw/clips/原文.md";
+    let human = "private/手工笔记.md";
+    let excluded = "ignored/排除页.md";
+    for (path, body) in [
+        (
+            active,
+            "# 阅读页\n\n当前页要点。[[出链]] [[private/手工笔记]] [[ignored/排除页]]",
+        ),
+        (outbound, "# 出链\n\n出链资料。[[阅读页]]"),
+        (inbound, "# 反链\n\n反链资料。[[wiki/concepts/阅读页]]"),
+        (wiki, "# SQLite\n\n知识整理后的结论。"),
+        (raw, "# sqlite wal 并发\n\n原文细节。"),
+        (human, "# sqlite wal 并发\n\n禁止发送手工页。[[阅读页]]"),
+        (excluded, "# sqlite wal 并发\n\n禁止发送排除页。[[阅读页]]"),
+    ] {
+        storage.create_markdown_document(path, body).unwrap();
+    }
+    let loaded = storage.get_vault_config().unwrap();
+    let mut config = loaded.config.0;
+    config.exclude_dirs.push("ignored".into());
+    storage.save_vault_config(&loaded.revision, config).unwrap();
+    let question = "sqlite wal 并发";
+    let prepared = storage
+        .prepare_chat_turn(None, question, Some(active), true)
+        .unwrap();
+    assert_eq!(
+        prepared
+            .citations
+            .iter()
+            .map(|c| c.path.as_str())
+            .collect::<Vec<_>>(),
+        [active, outbound, inbound, wiki, raw],
+    );
+    assert!(prepared.citations.iter().all(|c| c.kind == "local"));
+    let messages = prepared.model_messages(question);
+    let context = messages.last().unwrap()["content"].as_str().unwrap();
+    for text in [
+        "[1] [当前阅读] [知识页]",
+        "当前页要点",
+        "出链资料",
+        "反链资料",
+        "[4] [知识页]",
+        "[5] [原文]",
+    ] {
+        assert!(context.contains(text), "{text}");
+    }
+    assert!(!context.contains("禁止发送"));
+    assert_eq!(
+        storage
+            .prepare_chat_turn(None, question, Some(active), false)
+            .unwrap()
+            .citations
+            .len(),
+        3
+    );
+    for path in [human, excluded, "../outside.md"] {
+        let prepared = storage
+            .prepare_chat_turn(None, question, Some(path), true)
+            .unwrap();
+        assert_eq!(
+            prepared
+                .citations
+                .iter()
+                .map(|c| c.path.as_str())
+                .collect::<Vec<_>>(),
+            [wiki, raw],
+        );
+    }
+}
+
+#[test]
+fn manually_reorganizes_latest_raw_text_into_multiple_revertible_pages() {
+    let dir = TestDir::new();
+    let mut storage = standard_vault(&dir);
+    let path = "raw/clips/fixture.md";
+    storage
+        .create_markdown_document(path, "# 原文\n旧内容")
+        .unwrap();
+    let raw = "# 原文\n\n先备份，再校验。备份保留七天。\n\n访问量翻倍。";
+    fs::write(dir.0.join(path), raw).unwrap();
+    storage
+        .create_markdown_document("raw/notes/capture.md", "随手记")
+        .unwrap();
+    assert!(
+        storage
+            .prepare_raw_reorganization("raw/notes/capture.md", false)
+            .is_err()
+    );
+    let source = storage.prepare_raw_reorganization(path, false).unwrap();
+    assert_eq!(source.text, raw);
+    let sources = std::slice::from_ref(&source);
+    let context = storage.prepare_compilation(sources).unwrap();
+    let output = fixture_output(
+        context,
+        sources,
+        json!({
+            "routes": [
+                {"units": ["s1"],"target":{"new":{"type":"concept","title":"备份规则"}},"relation":"extends"},
+                {"units": ["s1"],"target":{"new":{"type":"entity","title":"访问记录"}},"relation":"extends"}
+            ],
+            "summary":"拆成两个主题",
+            "ops": [
+                {"op":"create_page","page":"n1","lead":"","sections":[{"heading":"操作","claims":[
+                    {"text":"备份后执行校验","quote":"先备份，再校验。","source":"s1"},
+                    {"text":"保留一周的备份","quote":"备份保留七天。","source":"s1"}
+                ]}]},
+                {"op":"create_page","page":"n2","lead":"","sections":[{"heading":"记录","claims":[
+                    {"text":"流量上升","quote":"访问量翻倍。","source":"s1"}
+                ]}]}
+            ],
+        }),
+    );
+    let current_raw = format!("{raw}\n\n");
+    fs::write(dir.0.join(path), &current_raw).unwrap();
+    let (change, summary) = storage
+        .apply_raw_compilation(&source, "fixture", output)
+        .unwrap();
+    assert_eq!(change.trigger, "手动重新整理");
+    assert_eq!(summary.applied, 2);
+    assert_eq!(change.page_paths.len(), 2);
+    for page in &change.page_paths {
+        assert!(storage.prepare_raw_reorganization(page, true).is_err());
+        let detail = storage.read_document_detail(page).unwrap();
+        assert_eq!(detail.citations[0].raw_path, path);
+        assert!(
+            storage
+                .read_citation_context(page, &detail.citations[0].ref_label)
+                .unwrap()
+                .verified
+        );
+    }
+    let result = storage.revert_changeset(&change.id).unwrap();
+    assert_eq!(result.restored.len(), 2);
+    assert_eq!(fs::read_to_string(dir.0.join(path)).unwrap(), current_raw);
+}
+
+#[test]
+fn saves_chat_under_a_custom_title_with_only_verified_quotes_and_undo() {
     let dir = TestDir::new();
     let mut storage = standard_vault(&dir);
     let source = "raw/notes/citation.md";
     storage
-        .create_markdown_document(source, "# 本地原文\n\n证据句。")
+        .create_markdown_document(source, "# 本地原文\n\n证据  句。")
+        .unwrap();
+    let wiki = "wiki/concepts/知识整理.md";
+    storage
+        .create_markdown_document(wiki, "# 知识整理\n只是二次整理的说法。")
+        .unwrap();
+    let collision = "wiki/syntheses/SQLite 并发记录.md";
+    storage
+        .create_markdown_document(collision, "# 已有同名文件")
         .unwrap();
     storage
         .connection
@@ -1080,24 +1251,78 @@ fn persists_one_chat_answer_with_its_evidence_and_keeps_protected_text() {
             [],
         )
         .unwrap();
-    let citations = json!([{ "index": 1, "kind": "raw", "path": source, "title": "原文",
-        "snippet": "证据句。", "capturedAt": null }])
+    let citations = json!([
+        { "index": 1, "kind": "local", "path": source, "title": "原文",
+          "snippet": "证据 句。", "capturedAt": null },
+        { "index": 2, "kind": "local", "path": wiki, "title": "知识整理",
+          "snippet": "只是二次整理的说法。", "capturedAt": null },
+        { "index": 3, "kind": "local", "path": source, "title": "未核验原文",
+          "snippet": "证据 句。编造的后半句。", "capturedAt": null },
+        { "index": 4, "kind": "ov_memory", "path": "viking://user/fixture/memories/a",
+          "title": "旧记忆", "snippet": "跨库记忆", "capturedAt": null }
+    ])
     .to_string();
     storage
         .connection
         .execute(
             "INSERT INTO chat_messages (id,conversation_id,role,content,citations_json,created_at)
-         VALUES ('reply','conv','assistant','结论来自原文[1]。',?1,'2026-11-26')",
-            [&citations],
+         VALUES ('reply','conv','assistant',?2,?1,'2026-11-26')",
+            params![
+                citations,
+                "结论来自原文[1]，也见 [2][3][4]。\n\n[^伪造]: 模型生成的脚注"
+            ],
         )
         .unwrap();
-    let path = storage.save_answer_to_wiki("conv", "reply", None).unwrap();
-    assert!(path.starts_with("wiki/syntheses/"));
+    let path = storage
+        .save_answer_to_wiki("conv", "reply", None, Some(" SQLite 并发记录 "))
+        .unwrap();
+    assert_eq!(path, "wiki/syntheses/SQLite 并发记录-2.md");
     let page = storage.read_document_detail(&path).unwrap();
+    assert_eq!(page.title, "SQLite 并发记录");
+    assert_eq!(page.citations.len(), 1);
     assert_eq!(page.citations[0].raw_path, source);
-    assert_eq!(page.citations[0].quote, "证据句。");
-    storage.save_answer_to_wiki("conv", "reply", None).unwrap();
+    assert_eq!(page.citations[0].quote, "证据  句。");
+    assert!(
+        storage
+            .read_citation_context(&path, &page.citations[0].ref_label)
+            .unwrap()
+            .verified
+    );
+    assert!(page.body.contains("参考来源（未经原文逐字核验）"));
+    assert!(page.body.contains("[2][3][4]"));
+    assert!(!page.body.contains("[^伪造]:"));
+    assert_eq!(
+        storage
+            .save_answer_to_wiki("conv", "reply", None, Some("SQLite 并发记录"))
+            .unwrap(),
+        path
+    );
     assert_eq!(storage.read_document_detail(&path).unwrap().body, page.body);
+    let overview = storage.list_organize_overview().unwrap();
+    assert_eq!(overview.changesets.len(), 1);
+    let change = &overview.changesets[0];
+    assert_eq!(change.trigger, "问答保存");
+    assert_eq!(change.summary, "保存对话回答至《SQLite 并发记录》");
+    assert_eq!(change.status, "applied");
+    assert!(
+        fs::read_to_string(dir.0.join("wiki/index.md"))
+            .unwrap()
+            .contains("SQLite 并发记录-2")
+    );
+    assert!(
+        fs::read_to_string(dir.0.join("wiki/log.md"))
+            .unwrap()
+            .contains(&change.summary)
+    );
+    assert_eq!(
+        storage.revert_changeset(&change.id).unwrap().restored,
+        [path.clone()]
+    );
+    assert!(!dir.0.join(&path).exists());
+    assert_eq!(
+        storage.read_document_detail(collision).unwrap().title,
+        "已有同名文件"
+    );
     let target = "wiki/concepts/Old.md";
     storage
         .create_markdown_document(target, "# 原知识\n")
@@ -1105,14 +1330,22 @@ fn persists_one_chat_answer_with_its_evidence_and_keeps_protected_text() {
     storage
         .append_human_understanding(target, "手工内容")
         .unwrap();
+    let original = storage.read_document_detail(target).unwrap().body;
     storage
-        .save_answer_to_wiki("conv", "reply", Some(target))
+        .save_answer_to_wiki("conv", "reply", Some(target), None)
         .unwrap();
     let page = storage.read_document_detail(target).unwrap();
     assert!(page.has_protected_section && page.body.contains("手工内容"));
+    let change = storage
+        .list_organize_overview()
+        .unwrap()
+        .changesets
+        .remove(0);
+    storage.revert_changeset(&change.id).unwrap();
+    assert_eq!(storage.read_document_detail(target).unwrap().body, original);
     assert!(
         storage
-            .save_answer_to_wiki("conv", "reply", Some(source))
+            .save_answer_to_wiki("conv", "reply", Some(source), None)
             .is_err()
     );
 }

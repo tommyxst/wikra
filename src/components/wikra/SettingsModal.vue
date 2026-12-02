@@ -25,10 +25,10 @@ import {
 } from '../../utils/wikra'
 
 const credentialLabels: Record<CredentialState, string> = {
-  unlinked: '未关联',
-  linked: '已关联',
-  missing: '系统凭据缺失',
-  unavailable: '暂无法查询系统凭据',
+  unlinked: '未保存密钥',
+  linked: '已安全保存',
+  missing: '系统安全存储中未找到密钥',
+  unavailable: '暂无法读取系统安全存储',
   invalid: '与当前知识库不匹配',
 }
 
@@ -137,8 +137,8 @@ const activeSnippetText = computed(() => {
 const rawAllowPolicySummary = computed(() => {
   const n = selectedRawAllow.value.length
   return n === 0
-    ? '当前策略：仅已配置知识目录（未放开任何原文目录）'
-    : `当前策略：已配置知识目录 + 已放开 ${n} 个原文目录`
+    ? '当前范围：仅已设置的知识页文件夹（未开放原文）'
+    : `当前范围：知识页文件夹 + 已开放 ${n} 个原文文件夹`
 })
 
 const effectiveConfigStatus = computed<VaultConfigStatus>(
@@ -210,11 +210,11 @@ const effectiveClipsDirOverview = computed(
 const vaultStatusPill = computed(() => {
   const st = props.vaultConfigState?.configStatus ?? effectiveConfigStatus.value
   const cfgPath = props.vaultConfigState?.configPath || '.wikra/config.json'
-  if (st === 'configured') return { text: `已配置（${cfgPath}）`, tone: 'success' }
-  if (st === 'sidecar') return { text: '仅本地浏览', tone: 'info' }
+  if (st === 'configured') return { text: `已设置（${cfgPath}）`, tone: 'success' }
+  if (st === 'sidecar') return { text: '只读浏览模式', tone: 'info' }
   if (st === 'corrupt') return { text: '配置文件无法读取', tone: 'error' }
   if (st === 'migrated_missing') return { text: '此前启用的配置文件已缺失', tone: 'error' }
-  return { text: '标准默认布局', tone: '' }
+  return { text: '默认文件夹结构', tone: '' }
 })
 
 const isMcpPaused = computed(
@@ -282,7 +282,7 @@ async function handleExportSkill() {
     skillFeedback.value = res.action === 'created'
       ? '已在知识库根目录生成 SKILL.md（技能名 wikra-lookup）。'
       : res.action === 'updated'
-        ? '已更新知识库根目录的 SKILL.md 托管区块。'
+        ? '已更新知识库根目录 SKILL.md 的自动维护部分。'
         : '知识库根目录的 SKILL.md 已是最新版本，无需改动。'
   } catch (err) {
     skillError.value = parseAppError(err)
@@ -312,8 +312,8 @@ async function handleSaveRawAllow() {
       agentInfo.value = { ...agentInfo.value, rawAllow: [...saved] }
     }
     rawAllowFeedback.value = saved.length === 0
-      ? '已保存：外部 Agent 仅可访问知识页，所有原文目录保持关闭。'
-      : `已保存目录授权：允许外部 Agent 读取 ${saved.length} 个原文目录。`
+      ? '已保存：外部 AI 仅可读取知识页，原文文件夹保持关闭。'
+      : `已保存权限：允许外部 AI 读取 ${saved.length} 个原文文件夹。`
   } catch (err) {
     rawAllowError.value = parseAppError(err)
   } finally {
@@ -463,7 +463,7 @@ async function fetchRemoteModels() {
     if (!modelName.value.trim() && list.length > 0) {
       modelName.value = list[0]
     }
-    modelFeedback.value = `已拉取 ${list.length} 个可用模型，可在模型 ID 输入框下拉选择。`
+    modelFeedback.value = `已获取 ${list.length} 个可用模型，可在模型名称输入框下拉选择。`
   } catch (err) {
     modelError.value = parseAppError(err)
   } finally {
@@ -557,7 +557,7 @@ async function retrySyncMemory() {
   ovFeedback.value = ''
   try {
     const count = await api.retryMemorySync(props.session)
-    ovFeedback.value = count > 0 ? `已将 ${count} 条未同步记录重新加入同步队列。` : '当前没有待补推的记录。'
+    ovFeedback.value = count > 0 ? `已将 ${count} 条历史未同步记录重新加入同步队列。` : '当前没有待重新同步的记录。'
   } catch (err) {
     ovError.value = parseAppError(err)
   } finally {
@@ -570,8 +570,8 @@ async function toggleCredentialLink(slot: CredentialSlot, linked: boolean) {
   try {
     await api.setCredential(props.session, slot, linked)
     await loadIntegrations()
-    if (slot === 'model') modelFeedback.value = linked ? '已关联系统凭据。' : '已解除凭据关联。'
-    else ovFeedback.value = linked ? '已关联系统凭据。' : '已解除凭据关联。'
+    if (slot === 'model') modelFeedback.value = linked ? '已关联已存密钥。' : '已取消密钥关联。'
+    else ovFeedback.value = linked ? '已关联已存密钥。' : '已取消密钥关联。'
   } catch (err) {
     if (slot === 'model') modelError.value = parseAppError(err)
     else ovError.value = parseAppError(err)
@@ -624,8 +624,8 @@ onUnmounted(() => {
             <div class="field">
               <label for="set-theme">界面主题</label>
               <select id="set-theme" v-model="theme">
-                <option value="slate">深色 · Cognitive Slate（默认）</option>
-                <option value="paper">浅色 · Paper Daylight</option>
+                <option value="slate">深色模式（默认）</option>
+                <option value="paper">浅色模式</option>
               </select>
             </div>
             <div class="field">
@@ -636,15 +636,15 @@ onUnmounted(() => {
               </select>
             </div>
             <div class="field">
-              <label for="set-buffer-sec">随手记合并缓冲秒数（0–300 秒）</label>
+              <label for="set-buffer-sec">随手记等待合并整理的时间（0–300 秒）</label>
               <input id="set-buffer-sec" v-model.number="bufferSeconds" type="number" min="0" max="300">
             </div>
             <div class="field" style="justify-content:flex-end;">
               <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-                <input v-model="autoOrganize" type="checkbox"> 随手记保存后自动加入整理队列
+                <input v-model="autoOrganize" type="checkbox"> 随手记保存后自动交给 AI 整理
               </label>
               <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-                <input v-model="autoSyncMemory" type="checkbox"> 整理完成后自动同步至记忆服务
+                <input v-model="autoSyncMemory" type="checkbox"> 自动重推历史待同步记录到 OpenViking
               </label>
             </div>
           </div>
@@ -661,7 +661,7 @@ onUnmounted(() => {
         <!-- 2. OpenAI-Compatible Model -->
         <section v-if="session" class="setting-card">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <strong>2. OpenAI 兼容模型与自定义网关</strong>
+            <strong>2. AI 模型连接（OpenAI 兼容接口）</strong>
             <span class="pill success">API Key 仅存 Windows 凭据管理器</span>
           </div>
 
@@ -669,7 +669,7 @@ onUnmounted(() => {
 
           <div class="form-grid">
             <div class="field full">
-              <label for="set-model-url">端点地址 Base URL（支持任意 OpenAI 兼容服务或本机网关）</label>
+              <label for="set-model-url">接口地址（Base URL，支持任意 OpenAI 兼容服务或本机代理）</label>
               <input
                 id="set-model-url"
                 v-model="modelEndpoint"
@@ -679,7 +679,7 @@ onUnmounted(() => {
               >
             </div>
             <div class="field">
-              <label for="set-model-name">主模型 ID</label>
+              <label for="set-model-name">模型名称</label>
               <div class="field-row">
                 <input
                   id="set-model-name"
@@ -719,8 +719,8 @@ onUnmounted(() => {
           <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;font-size:12px;">
             <span :style="{ color: modelIsLocal ? 'var(--text-secondary)' : 'var(--warning)' }">
               {{ modelIsLocal
-                ? '地址为本机回环；若经代理转发至第三方服务，请在下方核对发送范围。'
-                : '注意：当前为非本机远端地址，授权正文将发送至外部服务。' }}
+                ? '当前连的是本机地址；如果本机代理会转发到外部服务，请在下方确认发送范围。'
+                : '注意：当前连的是远程服务，授权范围内的正文会发给该服务。' }}
             </span>
             <div style="display:flex;gap:6px;">
               <button type="button" class="btn sm" :disabled="modelBusy || loadingIntegrations" @click="testSlot('model')">
@@ -733,19 +733,19 @@ onUnmounted(() => {
           </div>
 
           <div v-if="modelCred" style="font-size:11.5px;color:var(--muted);display:flex;align-items:center;justify-content:space-between;gap:8px;">
-            <span>系统凭据：{{ credentialLabels[modelCred.state] }}（<span class="mono">{{ modelCred.target }}</span>）</span>
+            <span>密钥状态：{{ credentialLabels[modelCred.state] }}（<span class="mono">{{ modelCred.target }}</span>）</span>
             <button
               v-if="modelCred.state !== 'linked'"
               type="button"
               class="btn quiet xs"
               @click="toggleCredentialLink('model', true)"
-            >关联已有凭据</button>
+            >使用已存密钥</button>
             <button
               v-else
               type="button"
               class="btn quiet xs"
               @click="toggleCredentialLink('model', false)"
-            >解除关联</button>
+            >取消关联</button>
           </div>
           <p v-if="modelFeedback" class="notice success" role="status">{{ modelFeedback }}</p>
           <ErrorNotice :error="modelError" />
@@ -754,7 +754,7 @@ onUnmounted(() => {
         <!-- 3. Local OpenViking Memory -->
         <section v-if="session" class="setting-card">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <strong>3. 记忆体系对接（本地 OpenViking）</strong>
+            <strong>3. 长期记忆服务（本地 OpenViking，可选）</strong>
             <span class="pill">{{ ovEnabled ? '已启用' : '纯本地模式' }}</span>
           </div>
 
@@ -764,7 +764,7 @@ onUnmounted(() => {
               <input id="set-ov-url" v-model="ovEndpoint" type="url" spellcheck="false" placeholder="http://127.0.0.1:1933">
             </div>
             <div class="field">
-              <label for="set-ov-ns">工作区命名空间</label>
+              <label for="set-ov-ns">分组名称（Namespace）</label>
               <input id="set-ov-ns" v-model="ovNamespace" type="text" spellcheck="false" placeholder="default">
             </div>
             <div class="field full">
@@ -781,13 +781,13 @@ onUnmounted(() => {
 
           <div style="display:flex;flex-wrap:wrap;gap:14px;font-size:12.5px;">
             <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-              <input v-model="ovEnabled" type="checkbox"> 启用 OpenViking 记忆服务
+              <input v-model="ovEnabled" type="checkbox"> 启用 OpenViking（问答时附带检索外部长期记忆）
             </label>
             <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-              <input v-model="ovSyncResources" type="checkbox"> 同步原文摘要到资源区
+              <input v-model="ovSyncResources" type="checkbox"> 历史队列：同步摘要到资源区（当前自动整理不主动写入）
             </label>
             <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-              <input v-model="ovCommitMemories" type="checkbox"> 提交整理要点抽取长期记忆
+              <input v-model="ovCommitMemories" type="checkbox"> 历史队列：抽取长期记忆（当前自动整理不主动写入）
             </label>
           </div>
 
@@ -797,7 +797,7 @@ onUnmounted(() => {
 
           <div style="display:flex;justify-content:flex-end;gap:6px;">
             <button v-if="ovEnabled" type="button" class="btn sm" :disabled="ovBusy" @click="retrySyncMemory">
-              补推未同步笔记
+              重新同步失败的记录
             </button>
             <button type="button" class="btn sm" :disabled="ovBusy || loadingIntegrations" @click="testSlot('memory')">
               测试连接
@@ -817,33 +817,33 @@ onUnmounted(() => {
             <thead>
               <tr>
                 <th>数据类型</th>
-                <th>AI 模型端点</th>
-                <th>记忆服务</th>
-                <th>本地只读共享</th>
+                <th>发送给 AI 模型</th>
+                <th>发送给 OpenViking</th>
+                <th>外部 AI 工具（MCP）</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td>随手笔记原文</td>
+                <td>随手记原文</td>
                 <td>
                   <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
-                    <input v-model="allowNoteFulltextToModel" type="checkbox"> 允许发送整理
+                    <input v-model="allowNoteFulltextToModel" type="checkbox"> 允许发送给 AI 整理
                   </label>
                 </td>
-                <td><span class="pill">仅同步事件摘要</span></td>
-                <td><span class="pill">默认不暴露</span></td>
+                <td><span class="pill">当前不自动写入</span></td>
+                <td><span class="pill">默认不公开</span></td>
               </tr>
               <tr>
                 <td>收件箱收藏文章</td>
-                <td>仅发标出重点（或整篇确认）</td>
-                <td>仅同步摘要</td>
-                <td>默认不暴露</td>
+                <td>默认仅发标出的重点（可手动选整篇）</td>
+                <td>当前不自动写入</td>
+                <td>默认不公开</td>
               </tr>
               <tr>
                 <td>整理后的知识页</td>
-                <td>按问答/整理范围发送</td>
-                <td>按目录授权同步</td>
-                <td><span class="pill">本地 Markdown 兼容</span></td>
+                <td>按问答或整理范围发送</td>
+                <td>问答时只读检索</td>
+                <td><span class="pill">默认只读开放</span></td>
               </tr>
             </tbody>
           </table>
@@ -892,28 +892,28 @@ onUnmounted(() => {
 
           <div v-if="session" class="section-box" style="margin-top:2px;">
             <div class="row-between">
-              <strong style="font-size:12.5px;">目录角色与写入落点</strong>
+              <strong style="font-size:12.5px;">文件夹用途与存放位置</strong>
               <button
                 type="button"
                 class="btn sm"
                 :class="isConfigAbnormal ? 'danger-outline' : 'primary'"
                 @click="emit('openVaultMapping')"
-              >{{ isConfigAbnormal ? '打开配置修复' : '配置目录角色' }}</button>
+              >{{ isConfigAbnormal ? '打开配置修复' : '设置文件夹用途' }}</button>
             </div>
 
             <div class="preview-grid">
               <div class="preview-cell">
-                <span class="preview-cell-title">知识目录（AI 可整理）</span>
+                <span class="preview-cell-title">知识页文件夹（AI 可整理）</span>
                 <div class="preview-chips">
                   <template v-if="effectiveWikiRoots.length > 0">
                     <span v-for="w in effectiveWikiRoots" :key="w" class="path-chip wiki">{{ w }}/</span>
                   </template>
-                  <span v-else class="hint">尚未指定 · AI 不会改写任何目录</span>
+                  <span v-else class="hint">尚未指定 · AI 不会改写任何文件夹</span>
                 </div>
               </div>
 
               <div class="preview-cell">
-                <span class="preview-cell-title">原料目录（只读原件）</span>
+                <span class="preview-cell-title">原文文件夹（只读，AI 不改写）</span>
                 <div class="preview-chips">
                   <template v-if="effectiveRawDirsOverview.length > 0">
                     <span v-for="r in effectiveRawDirsOverview" :key="r" class="path-chip raw">{{ r }}/</span>
@@ -932,7 +932,7 @@ onUnmounted(() => {
               </div>
 
               <div class="preview-cell">
-                <span class="preview-cell-title">人工保留目录</span>
+                <span class="preview-cell-title">个人自管文件夹</span>
                 <div class="preview-chips">
                   <span
                     v-for="h in effectiveHumanDirsOverview.slice(0, 4)"
@@ -940,13 +940,13 @@ onUnmounted(() => {
                     class="path-chip"
                   >{{ h }}/</span>
                   <span class="hint">
-                    {{ effectiveHumanDirsOverview.length > 0 ? '及其他未指定目录' : '所有未指定目录默认归为人工保留' }}
+                    {{ effectiveHumanDirsOverview.length > 0 ? '及其他未指定文件夹' : '其他未指定的文件夹默认归个人自管，AI 不会改动' }}
                   </span>
                 </div>
               </div>
 
               <div class="preview-cell">
-                <span class="preview-cell-title">彻底屏蔽目录</span>
+                <span class="preview-cell-title">已忽略的文件夹</span>
                 <div class="preview-chips">
                   <span v-for="ex in effectiveExcludeDirsOverview" :key="ex" class="path-chip exclude">{{ ex }}</span>
                 </div>
@@ -970,7 +970,7 @@ onUnmounted(() => {
         <!-- 6. External Agent Integration (Read-Only MCP & SKILL.md) -->
         <section v-if="session" class="setting-card">
           <div class="row-between">
-            <strong>6. 外部 Agent 接入（只读 MCP 与 SKILL.md）</strong>
+            <strong>6. 给外部 AI 工具接入知识库（只读 MCP）</strong>
             <span class="pill" :class="isMcpPaused ? 'warning' : 'success'">
               {{ isMcpPaused ? '已暂停外部读取' : '只读本机访问 · 绝不改写知识库' }}
             </span>
@@ -986,7 +986,7 @@ onUnmounted(() => {
             <!-- D1-A Paused / Abnormal Policy Banner -->
             <div v-if="isConfigAbnormal" class="notice error row-between" role="alert">
               <span style="flex:1 1 280px;">
-                <strong>当前配置文件异常，已暂停外部读取（外部 Agent 读不到任何文件，仅保留连接握手），请先修复目录配置。</strong>
+                <strong>当前配置文件异常，已暂停外部读取（外部 AI 读不到任何文件，仅保留连接检测），请先修复文件夹设置。</strong>
               </span>
               <button
                 type="button"
@@ -997,13 +997,13 @@ onUnmounted(() => {
 
             <div v-else-if="effectiveWikiRoots.length === 0" class="notice warning row-between" role="status">
               <span style="flex:1 1 280px;">
-                <strong>当前未配置知识目录，已暂停外部读取（外部 Agent 读不到任何文件）。</strong>
+                <strong>当前未设置知识页文件夹，已暂停外部读取（外部 AI 读不到任何文件）。</strong>
               </span>
               <button
                 type="button"
                 class="btn sm"
                 @click="emit('openVaultMapping')"
-              >去配置目录角色</button>
+              >去设置文件夹用途</button>
             </div>
 
             <!-- 6.1 Executable Probe & Local Handshake Self-Test -->
@@ -1020,7 +1020,7 @@ onUnmounted(() => {
                   class="btn sm"
                   :disabled="!agentInfo.mcpExeExists || testingMcp"
                   @click="handleTestMcp"
-                >{{ testingMcp ? '正在测试握手…' : '测试本地连接' }}</button>
+                >{{ testingMcp ? '正在测试连接…' : '测试本地连接' }}</button>
               </div>
 
               <div class="mono hint" style="word-break:break-all;">
@@ -1035,15 +1035,15 @@ onUnmounted(() => {
               <div v-if="mcpTestResult">
                 <div v-if="mcpTestResult.ok" class="row-flex" role="status">
                   <span v-if="isMcpPaused" class="pill warning">
-                    握手正常 · 协议 {{ mcpTestResult.protocolVersion || '已协商' }} · 已暂停外部读取（外部 Agent 读不到任何文件）
+                    连接正常 · 协议 {{ mcpTestResult.protocolVersion || '已协商' }} · 已暂停外部读取（外部 AI 读不到任何文件）
                   </span>
                   <span v-else class="pill success">
-                    握手正常 · 协议 {{ mcpTestResult.protocolVersion || '已协商' }} · 可用工具 {{ mcpTestResult.tools.length }} 个（暴露 {{ effectiveWikiRoots.length }} 个知识目录）
+                    连接正常 · 协议 {{ mcpTestResult.protocolVersion || '已协商' }} · 可用工具 {{ mcpTestResult.tools.length }} 个（开放 {{ effectiveWikiRoots.length }} 个知识页文件夹）
                   </span>
                 </div>
                 <div v-else class="notice error" role="alert" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
                   <span class="pill error">连接失败</span>
-                  <span>{{ mcpTestResult.error || '未能完成本地握手，请检查程序权限或知识库目录是否可读。' }}</span>
+                  <span>{{ mcpTestResult.error || '未能连上本地服务，请检查程序权限或知识库文件夹是否可读。' }}</span>
                 </div>
               </div>
               <ErrorNotice v-if="mcpTestError" :error="mcpTestError" />
@@ -1090,9 +1090,9 @@ onUnmounted(() => {
             <div style="padding-top:10px;border-top:1px solid var(--line-subtle);display:flex;flex-direction:column;gap:8px;">
               <div class="row-between">
                 <div class="row-flex">
-                  <strong style="font-size:12.5px;">Agent 使用说明（SKILL.md）</strong>
+                  <strong style="font-size:12.5px;">外部 AI 使用说明（SKILL.md）</strong>
                   <span class="pill" :class="agentInfo.skillExists ? 'info' : ''">
-                    {{ agentInfo.skillExists ? '已导出（Vault 根）' : '尚未导出' }}
+                    {{ agentInfo.skillExists ? '已生成（知识库根目录）' : '尚未生成' }}
                   </span>
                 </div>
                 <button
@@ -1100,11 +1100,11 @@ onUnmounted(() => {
                   class="btn sm"
                   :disabled="exportingSkill"
                   @click="handleExportSkill"
-                >{{ exportingSkill ? '正在生成…' : '生成 / 更新 Vault 根 SKILL.md' }}</button>
+                >{{ exportingSkill ? '正在生成…' : '生成 / 更新根目录 SKILL.md' }}</button>
               </div>
 
               <div class="hint" style="word-break:break-all;">
-                导出路径：<span class="mono">{{ agentInfo.skillPath }}</span>（固定技能名 <span class="mono">wikra-lookup</span>，仅维护托管区块，不改动你的手写内容）
+                导出路径：<span class="mono">{{ agentInfo.skillPath }}</span>（固定技能名 <span class="mono">wikra-lookup</span>，仅更新自动维护部分，不会改动你的手写内容）
               </div>
 
               <p v-if="skillFeedback" class="notice success" role="status">{{ skillFeedback }}</p>
@@ -1112,7 +1112,7 @@ onUnmounted(() => {
 
               <div class="skill-install-box">
                 <span style="color:var(--text-secondary);">
-                  生成到知识库根目录后，外部 Agent 不会自动扫描该文件。请按所用工具将其复制到对应技能目录（目录名需保持 <code class="mono">wikra-lookup</code>）：
+                  生成到知识库根目录后，外部 AI 不会自动扫描该文件。请按所用工具将其复制到对应技能目录（目录名需保持 <code class="mono">wikra-lookup</code>）：
                 </span>
                 <div v-for="target in skillCopyTargets" :key="target.key" class="skill-path-row">
                   <div class="row-flex" style="min-width:0;flex:1 1 220px;">
@@ -1130,21 +1130,21 @@ onUnmounted(() => {
 
             <!-- 6.4 Raw Directory Allowlist (Hidden when MCP paused / D1-A) -->
             <div style="padding-top:10px;border-top:1px solid var(--line-subtle);display:flex;flex-direction:column;gap:10px;">
-              <strong style="font-size:12.5px;">允许外部 Agent 读取的原文目录</strong>
+              <strong style="font-size:12.5px;">允许外部 AI 读取的原文文件夹</strong>
 
               <div v-if="isMcpPaused" class="notice" style="color:var(--muted);">
-                完成知识目录配置后，可在此按需放开指定原文目录给外部 Agent。
+                完成知识页文件夹设置后，可在此按需开放指定原文文件夹给外部 AI。
               </div>
 
               <template v-else>
                 <div class="notice" style="display:flex;flex-direction:column;gap:5px;">
                   <div class="row-flex">
-                    <strong style="color:var(--text);">默认对外可见知识目录：</strong>
+                    <strong style="color:var(--text);">默认对外开放的知识页文件夹：</strong>
                     <span v-for="w in effectiveWikiRoots" :key="w" class="path-chip wiki">{{ w }}/</span>
-                    <span class="hint">（含页内已有逐字短引）</span>
+                    <span class="hint">（含页内附带的原文引文）</span>
                   </div>
                   <span>
-                    外部 Agent 看不到未勾选的原料目录、人工保留目录、屏蔽目录、<code class="mono">.wikra/</code>、草稿与凭据。勾选下方目录后，外部 Agent 可检索、读取该目录内的原文，并在查证引文时获得原段前后各 1 段上下文（最多 1,200 字）。
+                    外部 AI 看不到未勾选的原文文件夹、个人自管文件夹、已忽略文件夹、<code class="mono">.wikra/</code>、草稿与密钥。勾选下方文件夹后，外部 AI 可检索、读取里面的原文，并在查证引文时看到原段前后各 1 段上下文（最多 1,200 字）。
                   </span>
                 </div>
 
@@ -1165,18 +1165,18 @@ onUnmounted(() => {
                       <div class="row-flex">
                         <span class="mono" style="font-size:12px;font-weight:600;word-break:break-all;">{{ dir.path }}</span>
                         <span class="pill">{{ dir.fileCount }} 篇</span>
-                        <span v-if="dir.isCaptureDir" class="pill warning">随手记目录</span>
+                        <span v-if="dir.isCaptureDir" class="pill warning">随手记文件夹</span>
                       </div>
                       <span class="hint">
                         {{ dir.isCaptureDir
                           ? '私人随手记 · 建议保持关闭'
-                          : '原料目录 · 默认对外部 Agent 不可见' }}
+                          : '原文文件夹 · 默认对外部 AI 不可见' }}
                       </span>
                     </div>
                   </label>
                 </div>
                 <p v-else class="hint">
-                  当前原料目录下暂无可单独授权的子目录。
+                  当前原文文件夹下暂无可单独开放的子文件夹。
                 </p>
 
                 <div class="row-between">
@@ -1186,7 +1186,7 @@ onUnmounted(() => {
                     class="btn primary sm"
                     :disabled="savingRawAllow"
                     @click="handleSaveRawAllow"
-                  >{{ savingRawAllow ? '正在保存…' : '保存目录授权' }}</button>
+                  >{{ savingRawAllow ? '正在保存…' : '保存文件夹权限' }}</button>
                 </div>
 
                 <p v-if="rawAllowFeedback" class="notice success" role="status">{{ rawAllowFeedback }}</p>
@@ -1198,7 +1198,7 @@ onUnmounted(() => {
       </div>
 
       <div class="hud-foot">
-        <span style="font-size:12px;color:var(--muted);">目录配置保存在 .wikra/ 目录，绝不破坏你的笔记原件</span>
+        <span style="font-size:12px;color:var(--muted);">文件夹设置保存在 .wikra/ 目录，绝不改动你的原始笔记</span>
         <button type="button" class="btn primary sm" @click="emit('close')">完成</button>
       </div>
     </div>

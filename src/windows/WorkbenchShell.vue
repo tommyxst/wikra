@@ -9,7 +9,6 @@ import BufferQueueModal from '../components/wikra/BufferQueueModal.vue'
 import ConflictReviewView from '../components/wikra/ConflictReviewView.vue'
 import InboxReaderView from '../components/wikra/InboxReaderView.vue'
 import InboxSidebar from '../components/wikra/InboxSidebar.vue'
-import KnowledgeGraphView from '../components/wikra/KnowledgeGraphView.vue'
 import LibrarySidebar from '../components/wikra/LibrarySidebar.vue'
 import MetadataBackfillModal from '../components/wikra/MetadataBackfillModal.vue'
 import OrganizeView from '../components/wikra/OrganizeView.vue'
@@ -18,6 +17,7 @@ import RightCompanionPane from '../components/wikra/RightCompanionPane.vue'
 import SettingsModal from '../components/wikra/SettingsModal.vue'
 import VaultMappingModal from '../components/wikra/VaultMappingModal.vue'
 import VaultOnboardingModal from '../components/wikra/VaultOnboardingModal.vue'
+import VaultOverviewView from '../components/wikra/VaultOverviewView.vue'
 import WikiDocumentView from '../components/wikra/WikiDocumentView.vue'
 import type {
   ChangesetItem,
@@ -28,12 +28,10 @@ import type {
   DocumentDetail,
   DocWidthMode,
   GlobalSearchHit,
-  GraphGap,
   HotkeyStatus,
   InboxItemDetail,
   InboxItemSummary,
   IntegrationsConfig,
-  KnowledgeGraph,
   LibraryTree,
   LintReport,
   MemoryConfig,
@@ -41,11 +39,13 @@ import type {
   ModelConfig,
   OpenedWorkspace,
   OrganizeOverview,
+  OverviewCard,
   ThemeName,
   VaultConfigState,
   VaultConfigStatus,
   WikilinkCandidate,
   WikilinkMatch,
+  WikraOverview,
 } from '../m2'
 import {
   applyBodyPreferences,
@@ -126,7 +126,7 @@ const hotkeyError = ref<UiError | null>(null)
 // ============================================================================
 // Navigation, Tabs & Responsive Layout State
 // ============================================================================
-const activeWorkspace = ref<'docs' | 'organize' | 'graph'>('docs')
+const activeWorkspace = ref<'overview' | 'docs' | 'organize'>('overview')
 const docLeftMode = ref<'library' | 'inbox'>('library')
 const libraryFilter = ref<'all' | 'wiki' | 'raw'>('all')
 const inboxFilter = ref<'pending' | 'archived' | 'all'>('pending')
@@ -140,12 +140,12 @@ const activeRawPath = ref('')
 const selectedInboxId = ref('')
 
 const rightOpenByView = ref<Record<string, boolean>>({
+  overview: false,
   library: true,
   raw: true,
   inbox: true,
   organize: false,
   review: false,
-  graph: false,
 })
 const rightTab = ref<'info' | 'chat'>('info')
 const chatMode = ref<'query' | 'review'>('query')
@@ -212,10 +212,9 @@ const lintFilterPagePath = ref<string | null>(null)
 const rollbackFeedbackByCs = ref<Record<string, string>>({})
 const revertBlockedByCs = ref<Record<string, { message: string; childIds: string[] }>>({})
 
-const knowledgeGraph = ref<KnowledgeGraph | null>(null)
-const graphLoading = ref(false)
-const graphError = ref<UiError | null>(null)
-const includeMetaPages = ref(false)
+const wikraOverview = ref<WikraOverview | null>(null)
+const overviewLoading = ref(false)
+const overviewError = ref<UiError | null>(null)
 
 // Global Search (Ctrl+K)
 const searchInputEl = ref<HTMLInputElement>()
@@ -232,6 +231,7 @@ let searchDebounce: number | undefined
 let bufferTickTimer: number | undefined
 let docRequestSeq = 0
 let inboxRequestSeq = 0
+let overviewRequestSeq = 0
 const unlisteners: (() => void)[] = []
 let disposed = false
 
@@ -304,9 +304,9 @@ const activeHotkeyLabel = computed(() => {
 
 const currentTab = computed(() => openDocTabs.value.find((t) => t.id === activeDocTabId.value) || null)
 
-const currentViewMode = computed<'library' | 'raw' | 'inbox' | 'organize' | 'review' | 'graph'>(() => {
+const currentViewMode = computed<'overview' | 'library' | 'raw' | 'inbox' | 'organize' | 'review'>(() => {
+  if (activeWorkspace.value === 'overview') return 'overview'
   if (activeWorkspace.value === 'organize') return 'organize'
-  if (activeWorkspace.value === 'graph') return 'graph'
   if (currentTab.value?.kind === 'review') return 'review'
   if (currentTab.value?.kind === 'inbox') return 'inbox'
   if (currentTab.value?.kind === 'raw') return 'raw'
@@ -518,7 +518,7 @@ async function refreshVaultConfig(sessionOverride?: string): Promise<VaultConfig
 
 function dismissSidecarStrip() {
   vaultStripDismissed.value = true
-  showToast('已隐藏引导条（本次会话生效，随时可在设置中配置目录角色）')
+  showToast('已暂时收起提示，随时可在「设置」里指定文件夹用途')
 }
 
 async function copyConfigErrorDetail() {
@@ -546,7 +546,7 @@ async function recheckVaultConfig() {
       return
     }
     if (nextState.configStatus === 'corrupt' || nextState.configStatus === 'migrated_missing') {
-      showToast('配置文件仍有异常，可点击「打开配置修复」重建合法配置')
+      showToast('配置文件仍有问题，可点「重新设置文件夹」修复')
     } else if (prevStatus !== nextState.configStatus) {
       await handleVaultConfigSaved(nextState, true)
     } else {
@@ -600,8 +600,8 @@ async function reconcileTabsAfterVaultConfig(state: VaultConfigState) {
         const rescuedText = dirtyEditorState.value.draft
         dirtyEditorState.value = { path: '', dirty: false, draft: '' }
         showToast(
-          `《${tab.label}》所属目录已被排除并安全关闭，未保存草稿已暂存`,
-          [{ label: '复制未保存草稿', onClick: () => void copyRescuedDraft(rescuedText) }],
+          `《${tab.label}》所在文件夹已设为忽略，标签页已关闭，可复制未保存内容`,
+          [{ label: '复制未保存内容', onClick: () => void copyRescuedDraft(rescuedText) }],
         )
       }
       continue
@@ -648,17 +648,15 @@ async function handleVaultConfigSaved(saved: VaultConfigState, silentToast = fal
   vaultStripDismissed.value = false
   metadataPendingCount.value = null
   if (!silentToast) {
-    showToast(`已保存目录配置（${saved.configPath}），目录树与检索范围已更新`)
+    showToast(`文件夹设置已保存（${saved.configPath}），列表和搜索范围已更新`)
   }
   const tasks: Promise<unknown>[] = [
     refreshLibraryTree(false),
     refreshWikilinkCandidates(session),
     refreshOrganizeOverview(true),
     refreshLintReport(true),
+    refreshWikraOverview(true),
   ]
-  if (activeWorkspace.value === 'graph' || knowledgeGraph.value !== null) {
-    tasks.push(refreshKnowledgeGraph())
-  }
   await Promise.all(tasks)
   await reconcileTabsAfterVaultConfig(saved)
 }
@@ -678,6 +676,7 @@ async function handleMetadataApplied(_result: MetadataBackfillApplyResult) {
     refreshOrganizeOverview(false),
     refreshLibraryTree(false),
     refreshWikilinkCandidates(session),
+    refreshWikraOverview(true),
   ])
   void refreshLintReport(true)
   if (activeDoc.value) {
@@ -692,6 +691,7 @@ async function handleMetadataReverted(_changesetId: string) {
     refreshOrganizeOverview(false),
     refreshLibraryTree(false),
     refreshWikilinkCandidates(session),
+    refreshWikraOverview(true),
   ])
   void refreshLintReport(true)
   if (activeDoc.value) {
@@ -721,7 +721,7 @@ function applyWorkspace(opened: OpenedWorkspace) {
   dirtyEditorState.value = { path: '', dirty: false, draft: '' }
   wikilinkDisambig.value = null
   onboardingOpen.value = false
-  activeWorkspace.value = 'docs'
+  activeWorkspace.value = 'overview'
   docLeftMode.value = 'library'
   openDocTabs.value = []
   activeDocTabId.value = ''
@@ -735,7 +735,8 @@ function applyWorkspace(opened: OpenedWorkspace) {
   externalChangedPaths.value = {}
   recallCurtainPagePath.value = null
   chatMode.value = 'query'
-  knowledgeGraph.value = null
+  wikraOverview.value = null
+  overviewError.value = null
   searchQuery.value = ''
   searchOpen.value = false
   searchHits.value = []
@@ -749,7 +750,7 @@ function applyWorkspace(opened: OpenedWorkspace) {
   if (opened.recovered.length > 0) {
     showToast(`已自动恢复 ${opened.recovered.length} 条未完成随手记`)
   }
-  void refreshAllData(opened.session, true)
+  void refreshAllData(opened.session, false)
 }
 
 async function refreshAllData(session: string, openInitialDoc = false) {
@@ -759,10 +760,36 @@ async function refreshAllData(session: string, openInitialDoc = false) {
     refreshLibraryTree(openInitialDoc),
     refreshInboxList(),
     refreshOrganizeOverview(),
+    refreshWikraOverview(false),
     refreshWikilinkCandidates(session),
   ])
-  // Background L1 structure lint cache so wiki toolbar badge appears without blocking open.
+  // Background L1 structure lint cache so overview health & wiki badge appear without blocking open.
   void refreshLintReport(true)
+}
+
+async function refreshWikraOverview(fromBackground = false) {
+  const session = workspace.value?.session
+  if (!session) return
+  const seq = ++overviewRequestSeq
+  if (!fromBackground && !wikraOverview.value) {
+    overviewLoading.value = true
+    overviewError.value = null
+  }
+  try {
+    const data = await api.getWikraOverview(session)
+    if (seq === overviewRequestSeq && workspace.value?.session === session) {
+      wikraOverview.value = data
+      overviewError.value = null
+    }
+  } catch (err) {
+    if (seq === overviewRequestSeq && workspace.value?.session === session && !fromBackground) {
+      overviewError.value = parseAppError(err)
+    }
+  } finally {
+    if (seq === overviewRequestSeq && workspace.value?.session === session) {
+      overviewLoading.value = false
+    }
+  }
 }
 
 async function refreshWikilinkCandidates(sessionOverride?: string) {
@@ -941,23 +968,6 @@ async function refreshOrganizeOverview(fromBackground = false) {
   }
 }
 
-async function refreshKnowledgeGraph() {
-  const session = workspace.value?.session
-  if (!session) return
-  graphLoading.value = true
-  graphError.value = null
-  try {
-    const g = await api.getKnowledgeGraph(session, includeMetaPages.value)
-    if (workspace.value?.session === session) {
-      knowledgeGraph.value = g
-    }
-  } catch (err) {
-    if (workspace.value?.session === session) graphError.value = parseAppError(err)
-  } finally {
-    if (workspace.value?.session === session) graphLoading.value = false
-  }
-}
-
 // ============================================================================
 // Navigation & Tab Actions
 // ============================================================================
@@ -1044,18 +1054,21 @@ function openConflictReview(conflictId?: string) {
   })
 }
 
-function switchWorkspace(ws: 'library' | 'inbox' | 'organize' | 'graph') {
+function switchWorkspace(ws: 'overview' | 'library' | 'inbox' | 'organize') {
+  if (ws === 'overview') {
+    activeWorkspace.value = 'overview'
+    resetRecallIfDifferentPage(undefined)
+    void refreshWikraOverview(Boolean(wikraOverview.value))
+    void refreshOrganizeOverview(true)
+    void refreshInboxList()
+    void refreshLintReport(true)
+    return
+  }
   if (ws === 'organize') {
     activeWorkspace.value = 'organize'
     resetRecallIfDifferentPage(undefined)
     void refreshOrganizeOverview()
     void refreshLintReport(!lintReport.value ? false : true)
-    return
-  }
-  if (ws === 'graph') {
-    activeWorkspace.value = 'graph'
-    resetRecallIfDifferentPage(undefined)
-    void refreshKnowledgeGraph()
     return
   }
   if (ws === 'inbox') {
@@ -1107,6 +1120,7 @@ async function handleCreateWikiPage(nameOrPath: string) {
   try {
     const created = await api.createMarkdownDocument(session, relPath, initialBody)
     await refreshLibraryTree()
+    void refreshWikraOverview(true)
     editorMode.value = 'source'
     openDocTab({ id: `page:${created.path}`, kind: 'page', ref: created.path, label: created.title })
     activeDoc.value = created
@@ -1123,6 +1137,7 @@ function handleDocumentSaved(updated: DocumentDetail) {
   externalChangedPaths.value = { ...externalChangedPaths.value, [updated.path]: false }
   void refreshLibraryTree()
   void refreshLintReport(true)
+  void refreshWikraOverview(true)
   showToast('已保存修改至本地 Markdown 文件')
 }
 
@@ -1148,6 +1163,10 @@ async function handleToggleTask(task: DocTaskItem) {
 }
 
 async function openEvidenceSplit(citation: DocCitation) {
+  if (activeWorkspace.value === 'overview' && citation.rawPath) {
+    await openRawFile(citation.rawPath)
+    return
+  }
   const pagePath = activeDoc.value?.path || activePagePath.value
   if (!pagePath) return
   evidenceByPage.value = { ...evidenceByPage.value, [pagePath]: citation }
@@ -1293,9 +1312,16 @@ async function handleReorganizeRaw(path: string) {
   if (!session || reorganizingRaw.value) return
   reorganizingRaw.value = true
   try {
-    await api.triggerNoteOrganize(session, path)
-    showToast('已重新发起整理，完成后会自动同步知识页')
-    void refreshOrganizeOverview(true)
+    const summary = await api.reorganizeRawDocument(session, path)
+    await Promise.all([refreshLibraryTree(false), refreshOrganizeOverview(true), refreshWikraOverview(true)])
+    void refreshLintReport(true)
+    if (activeDoc.value?.path === path) {
+      void loadDocument(path, true)
+    }
+    const parts: string[] = []
+    if (summary.applied > 0) parts.push(`已更新 ${summary.applied} 处`)
+    if (summary.pending > 0) parts.push(`${summary.pending} 处待确认`)
+    showToast(parts.length ? `重新整理完成：${parts.join('，')}` : '已完成重新整理')
   } catch (err) {
     showToast(parseAppError(err).safeMessage)
   } finally {
@@ -1313,14 +1339,14 @@ async function handleInboxIngest(input: string) {
   inboxError.value = null
   try {
     const created = await api.ingestInboxInput(session, input)
-    await Promise.all([refreshInboxList(), refreshLibraryTree()])
+    await Promise.all([refreshInboxList(), refreshLibraryTree(), refreshWikraOverview(true)])
     // Remove placeholder empty tab if present
     openDocTabs.value = openDocTabs.value.filter((t) => t.id !== 'inbox:__empty__')
     openDocTab({ id: `inbox:${created.id}`, kind: 'inbox', ref: created.id, label: created.title })
     activeInbox.value = created
     showToast(
       created.fetchStatus === 'stub'
-        ? '该网页需登录后查看，已保存链接等待粘贴正文'
+        ? '未能自动获取网页正文，已保存链接，可手动粘贴内容'
         : '已收入收件箱，可直接阅读原文并标重点',
     )
   } catch (err) {
@@ -1355,7 +1381,7 @@ async function handleCompileInbox(mode: 'excerpt' | 'full' | 'archive') {
   try {
     const updated = await api.compileInboxItem(session, item.id, mode)
     activeInbox.value = updated
-    await Promise.all([refreshInboxList(), refreshLibraryTree(), refreshOrganizeOverview(true)])
+    await Promise.all([refreshInboxList(), refreshLibraryTree(), refreshOrganizeOverview(true), refreshWikraOverview(true)])
     void refreshLintReport(true)
     if (mode === 'archive') {
       showToast('已存档，原文仍保留在知识库「原文」中可随时阅读')
@@ -1388,7 +1414,7 @@ async function handleCompleteStub(pastedBody: string) {
   try {
     const updated = await api.completeInboxStub(session, item.id, pastedBody)
     activeInbox.value = updated
-    await Promise.all([refreshInboxList(), refreshLibraryTree()])
+    await Promise.all([refreshInboxList(), refreshLibraryTree(), refreshWikraOverview(true)])
     showToast('已存为本地原文，现在可阅读并标重点提炼')
   } catch (err) {
     inboxError.value = parseAppError(err)
@@ -1427,7 +1453,7 @@ async function handleFlushBufferNow() {
     bufferSecondsLeft.value = ov.bufferSecondsLeft
     syncBufferTimer()
     bufferModalOpen.value = false
-    showToast('已立即触发合并整理')
+    showToast('已开始整理这些笔记')
     void refreshLibraryTree()
   } catch (err) {
     showToast(parseAppError(err).safeMessage)
@@ -1479,7 +1505,7 @@ async function handleRevertChangeset(id: string) {
     }
 
     rollbackFeedbackByCs.value = { ...rollbackFeedbackByCs.value, [id]: feedback }
-    await Promise.all([refreshOrganizeOverview(), refreshLibraryTree()])
+    await Promise.all([refreshOrganizeOverview(), refreshLibraryTree(), refreshWikraOverview(true)])
     void refreshLintReport(true)
     if (activeDoc.value) void loadDocument(activeDoc.value.path)
     showToast(feedback)
@@ -1504,7 +1530,7 @@ async function handleRevertChangeset(id: string) {
 
 function handleLintUpdated(report: LintReport) {
   lintReport.value = report
-  void Promise.all([refreshOrganizeOverview(true), refreshLibraryTree()])
+  void Promise.all([refreshOrganizeOverview(true), refreshLibraryTree(), refreshWikraOverview(true)])
   if (activeDoc.value) void loadDocument(activeDoc.value.path, true)
 }
 
@@ -1513,19 +1539,19 @@ async function handleReviewDecided(payload: {
   changeset: ChangesetItem
   pageTitle: string
 }) {
-  await Promise.all([refreshOrganizeOverview(), refreshLibraryTree()])
+  await Promise.all([refreshOrganizeOverview(), refreshLibraryTree(), refreshWikraOverview(true)])
   void refreshLintReport(true)
   if (activeDoc.value) void loadDocument(activeDoc.value.path, true)
   showToast(
     payload.decision === 'apply'
-      ? `已采纳并写入《${payload.pageTitle}》，随时可一键撤销`
-      : `已丢弃《${payload.pageTitle}》的待审改动`,
+      ? `已确认并写入《${payload.pageTitle}》，随时可一键撤销`
+      : `已放弃对《${payload.pageTitle}》的修改建议`,
   )
 }
 
 async function handleEscalatedConflict(_conflict: ConflictItem) {
-  await Promise.all([refreshOrganizeOverview(), refreshLibraryTree()])
-  showToast('已转为观点冲突，可在上方卡片左右对比确认')
+  await Promise.all([refreshOrganizeOverview(), refreshLibraryTree(), refreshWikraOverview(true)])
+  showToast('已加入分歧待确认，可在上方卡片左右对比确认')
 }
 
 async function handleResolveConflict(payload: {
@@ -1538,34 +1564,44 @@ async function handleResolveConflict(payload: {
   if (!session || resolvingConflict.value) return
   resolvingConflict.value = true
   conflictError.value = null
+
+  let resolvedWikiTarget = payload.wikiTarget
+  if (!resolvedWikiTarget) {
+    const targetConflict = (organizeOverview.value?.conflicts || []).find((c) => c.id === payload.id)
+    const wikiPathSet = new Set(libraryTree.value.wikiPages.map((p) => p.path))
+    if (targetConflict?.currentPath && wikiPathSet.has(targetConflict.currentPath)) {
+      resolvedWikiTarget = targetConflict.currentPath
+    } else if (targetConflict?.incomingPath && wikiPathSet.has(targetConflict.incomingPath)) {
+      resolvedWikiTarget = targetConflict.incomingPath
+    }
+  }
+
   try {
-    await api.resolveConflict({ session, ...payload })
-    await Promise.all([refreshOrganizeOverview(), refreshLibraryTree()])
-    showToast('已确认冲突结论并同步知识库')
+    await api.resolveConflict({
+      session,
+      ...payload,
+      wikiTarget: resolvedWikiTarget,
+    })
+    await Promise.all([refreshOrganizeOverview(), refreshLibraryTree(), refreshWikraOverview(true)])
+    void refreshLintReport(true)
+    if (activeDoc.value) void loadDocument(activeDoc.value.path, true)
+    showToast('已按你的选择更新知识页，随时可在「整理」页撤销')
   } catch (err) {
-    conflictError.value = parseAppError(err)
+    const parsed = parseAppError(err)
+    conflictError.value = parsed
+    if (currentViewMode.value !== 'review') {
+      showToast(parsed.safeMessage)
+    }
   } finally {
     resolvingConflict.value = false
   }
 }
 
-async function handleDismissGraphGap(gapId: string) {
-  const session = workspace.value?.session
-  if (!session) return
-  try {
-    await api.dismissGraphGap(session, gapId)
-    await refreshKnowledgeGraph()
-    showToast('已忽略该关联建议')
-  } catch (err) {
-    showToast(parseAppError(err).safeMessage)
-  }
-}
-
-function handleAskGraphGap(gap: GraphGap) {
-  rightOpenByView.value = { ...rightOpenByView.value, graph: true }
+function handleAskOverviewPage(card: OverviewCard) {
+  rightOpenByView.value = { ...rightOpenByView.value, overview: true }
   rightTab.value = 'chat'
   chatMode.value = 'query'
-  pendingAskPrompt.value = gap.question
+  pendingAskPrompt.value = `请结合知识页《${card.title}》（${card.path}）及其原文出处和关联笔记，概括它的核心结论、关键依据与待注意的边界。`
 }
 
 // ============================================================================
@@ -1588,12 +1624,13 @@ function exitTeachback() {
 function handleUnderstandingAppended(updated: DocumentDetail) {
   activeDoc.value = updated
   void refreshLibraryTree()
-  showToast('已写入受手动保护的「我的理解」')
+  void refreshWikraOverview(true)
+  showToast('已保存到本页「我的理解」（AI 不会改动）')
 }
 
 function handleAnswerSaved(created: DocumentDetail) {
-  void refreshLibraryTree()
-  showToast(`已沉淀为知识页：${created.title}`, [
+  void Promise.all([refreshLibraryTree(), refreshOrganizeOverview(true), refreshWikraOverview(true)])
+  showToast(`已保存为知识页：${created.title}`, [
     { label: '打开查看', onClick: () => void openWikiPage(created.path) },
   ])
 }
@@ -1725,9 +1762,9 @@ function handleGlobalKeydown(e: KeyboardEvent) {
   } else if (e.ctrlKey && e.key.toLowerCase() === 'j' && workspace.value) {
     e.preventDefault()
     setRightOpen(!isRightOpen.value)
-  } else if (e.ctrlKey && e.key.toLowerCase() === 'g' && workspace.value) {
+  } else if (e.ctrlKey && e.key === '1' && workspace.value) {
     e.preventDefault()
-    switchWorkspace('graph')
+    switchWorkspace('overview')
   }
 }
 
@@ -1758,6 +1795,7 @@ onMounted(async () => {
       trackUnlisten(await desktopWindow.listen('capture-closed', () => {
         void refreshLibraryTree()
         void refreshOrganizeOverview(true)
+        void refreshWikraOverview(true)
       }))
       trackUnlisten(await desktopWindow.listen<{ bufferSecondsLeft?: number }>('wikra-buffer-updated', ({ payload }) => {
         if (typeof payload?.bufferSecondsLeft === 'number') {
@@ -1766,11 +1804,13 @@ onMounted(async () => {
         }
         void refreshOrganizeOverview(true)
         void refreshLibraryTree()
+        void refreshWikraOverview(true)
       }))
       trackUnlisten(await desktopWindow.listen<{ summary?: string; changesetId?: string }>('wikra-organize-finished', ({ payload }) => {
         void refreshOrganizeOverview(true)
         void refreshLibraryTree()
         void refreshLintReport(true)
+        void refreshWikraOverview(true)
         if (activeDoc.value) void loadDocument(activeDoc.value.path, true)
         if (payload?.summary) {
           showToast(payload.summary, [
@@ -1784,11 +1824,13 @@ onMounted(async () => {
       trackUnlisten(await desktopWindow.listen('note-updated', () => {
         void refreshLibraryTree()
         void refreshOrganizeOverview(true)
+        void refreshWikraOverview(true)
         if (activeDoc.value) void loadDocument(activeDoc.value.path, true)
       }))
       trackUnlisten(await desktopWindow.listen('drawer-badge-updated', () => {
         void refreshOrganizeOverview(true)
         void refreshLibraryTree()
+        void refreshWikraOverview(true)
         if (activeDoc.value) void loadDocument(activeDoc.value.path, true)
       }))
       trackUnlisten(await desktopWindow.onResized(() => { void syncMaximized() }))
@@ -1963,15 +2005,15 @@ onUnmounted(() => {
           <UiIcon name="shield" size="sm" />
         </span>
         <span>
-          <strong>当前仅本地浏览（旁挂只读态）：</strong>原有目录仅本地浏览与搜索，AI 不改写、MCP 外部不可见
+          <strong>当前为只读浏览模式：</strong>原有笔记仅在本地查看和搜索，AI 不会修改，也不会共享给外部工具
         </span>
       </div>
       <div class="vault-strip-actions">
         <button type="button" class="btn active-toggle xs" @click="vaultMappingOpen = true">
-          配置目录角色
+          设置文件夹用途
         </button>
         <button type="button" class="btn quiet xs" @click="dismissSidecarStrip">
-          暂不配置（本次隐藏）
+          暂不设置（先收起）
         </button>
       </div>
     </div>
@@ -1986,13 +2028,13 @@ onUnmounted(() => {
           <UiIcon name="alert" size="sm" />
         </span>
         <span>
-          <strong>知识库配置文件无法读取（<code class="mono">{{ effectiveConfigPath }}</code>）：</strong>
-          {{ effectiveConfigError || '配置文件格式或字段校验有误' }}。当前已暂停 AI 整理与外部读取，本地浏览与正文复制不受影响。
+          <strong>文件夹配置文件无法读取（<code class="mono">{{ effectiveConfigPath }}</code>）：</strong>
+          {{ effectiveConfigError || '配置文件格式或内容有误' }}。已暂停 AI 整理和外部工具读取，本地查看与复制不受影响。
         </span>
       </div>
       <div class="vault-strip-actions">
         <button type="button" class="btn danger-outline xs" @click="vaultMappingOpen = true">
-          打开配置修复
+          重新设置文件夹
         </button>
         <button type="button" class="btn xs" :disabled="recheckingVaultConfig" @click="recheckVaultConfig">
           {{ recheckingVaultConfig ? '检测中…' : '重新检测' }}
@@ -2013,13 +2055,13 @@ onUnmounted(() => {
           <UiIcon name="alert" size="sm" />
         </span>
         <span>
-          <strong>未找到此前已启用的配置文件（<code class="mono">{{ effectiveConfigPath }}</code>）：</strong>
-          为防权限放宽，当前已暂停 AI 整理与外部读取，本地浏览与正文复制不受影响。
+          <strong>找不到之前的文件夹配置文件（<code class="mono">{{ effectiveConfigPath }}</code>）：</strong>
+          为安全起见，已暂停 AI 整理和外部工具读取，本地查看与复制不受影响。
         </span>
       </div>
       <div class="vault-strip-actions">
         <button type="button" class="btn danger-outline xs" @click="vaultMappingOpen = true">
-          打开配置修复
+          重新设置文件夹
         </button>
         <button type="button" class="btn xs" :disabled="recheckingVaultConfig" @click="recheckVaultConfig">
           {{ recheckingVaultConfig ? '检测中…' : '重新检测' }}
@@ -2031,6 +2073,18 @@ onUnmounted(() => {
     <div class="workspace-body">
       <nav class="nav-rail" aria-label="主导航">
         <div class="nav-group">
+          <button
+            type="button"
+            class="nav-item"
+            :class="{ active: activeWorkspace === 'overview' }"
+            title="总览 (Ctrl+1)"
+            :disabled="!workspace"
+            @click="switchWorkspace('overview')"
+          >
+            <UiIcon name="overview" size="lg" />
+            <span class="nav-label">总览</span>
+          </button>
+
           <button
             type="button"
             class="nav-item"
@@ -2060,7 +2114,7 @@ onUnmounted(() => {
             type="button"
             class="nav-item"
             :class="{ active: activeWorkspace === 'organize' }"
-            title="整理（查看 AI 整理记录、体检与需要你确认的冲突）"
+            title="整理（查看 AI 整理记录、链接检查与待确认分歧）"
             :disabled="!workspace"
             @click="switchWorkspace('organize')"
           >
@@ -2068,25 +2122,13 @@ onUnmounted(() => {
             <span class="nav-label">整理</span>
             <span v-if="organizeAttentionCount > 0" class="nav-badge warn">{{ organizeAttentionCount }}</span>
           </button>
-
-          <button
-            type="button"
-            class="nav-item"
-            :class="{ active: activeWorkspace === 'graph' }"
-            title="知识图谱 (Ctrl+G)"
-            :disabled="!workspace"
-            @click="switchWorkspace('graph')"
-          >
-            <UiIcon name="graph" size="lg" />
-            <span class="nav-label">图谱</span>
-          </button>
         </div>
 
         <div class="nav-group">
           <button
             type="button"
             class="nav-item"
-            :title="isDark ? '切换为浅色主题（Paper Daylight）' : '切换为深色主题（Cognitive Slate）'"
+            :title="isDark ? '切换为浅色模式' : '切换为深色模式'"
             @click="toggleTheme"
           >
             <UiIcon :name="isDark ? 'sun' : 'moon'" size="lg" />
@@ -2172,8 +2214,35 @@ onUnmounted(() => {
             </div>
           </div>
 
+          <VaultOverviewView
+            v-if="activeWorkspace === 'overview'"
+            :session="workspace.session"
+            :overview="wikraOverview"
+            :loading="overviewLoading"
+            :error="overviewError"
+            :organize-overview="organizeOverview"
+            :inbox-items="inboxItems"
+            :lint-report="lintReport"
+            :reverting-id="revertingId"
+            :resolving-conflict="resolvingConflict"
+            @open-wiki="openWikiPage"
+            @open-raw="openRawFile"
+            @open-inbox="openInboxItem"
+            @go-library="switchWorkspace('library')"
+            @go-inbox="switchWorkspace('inbox')"
+            @go-organize="switchWorkspace('organize')"
+            @open-conflict="openConflictReview"
+            @open-capture="openQuickCapture"
+            @open-settings="settingsOpen = true"
+            @ask-page="handleAskOverviewPage"
+            @revert-changeset="handleRevertChangeset"
+            @resolve-conflict="handleResolveConflict"
+            @retry="refreshWikraOverview(false)"
+            @toast="showToast"
+          />
+
           <OrganizeView
-            v-if="activeWorkspace === 'organize'"
+            v-else-if="activeWorkspace === 'organize'"
             :session="workspace.session"
             :overview="organizeOverview"
             :loading="organizeLoading"
@@ -2205,18 +2274,6 @@ onUnmounted(() => {
             @escalated-conflict="handleEscalatedConflict"
             @open-metadata-backfill="metadataBackfillOpen = true"
             @toast="showToast"
-          />
-
-          <KnowledgeGraphView
-            v-else-if="activeWorkspace === 'graph'"
-            :graph="knowledgeGraph"
-            :loading="graphLoading"
-            :error="graphError"
-            :include-meta-pages="includeMetaPages"
-            @update:include-meta-pages="includeMetaPages = $event; refreshKnowledgeGraph()"
-            @open-wiki="openWikiPage"
-            @dismiss-gap="handleDismissGraphGap"
-            @ask-gap="handleAskGraphGap"
           />
 
           <ConflictReviewView
@@ -2393,7 +2450,7 @@ onUnmounted(() => {
       @hotkey-request="updateHotkey"
       @open-onboarding="settingsOpen = false; onboardingOpen = true"
       @open-vault-mapping="vaultMappingOpen = true"
-      @index-rebuilt="refreshLibraryTree()"
+      @index-rebuilt="refreshLibraryTree(); refreshWikraOverview(true)"
     />
 
     <VaultMappingModal

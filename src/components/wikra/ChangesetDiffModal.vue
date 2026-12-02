@@ -200,14 +200,14 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
     class="overlay-layer"
     role="dialog"
     aria-modal="true"
-    aria-label="待审改动差异确认"
+    aria-label="确认 AI 修改建议"
     @click.self="emit('close')"
   >
     <div class="diff-modal">
       <div class="hud-head">
         <div class="row-flex" style="min-width:0;">
           <strong style="font-size:14px;">
-            待审改动确认 · {{ page?.title || pagePath }}
+            确认 AI 修改建议 · {{ page?.title || pagePath }}
           </strong>
           <span v-if="changesetSummary" class="hint" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
             {{ changesetSummary }}
@@ -237,13 +237,13 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
                 type="button"
                 class="btn quiet xs"
                 @click="showFullLines = !showFullLines"
-              >{{ showFullLines ? '仅看变更上下文' : '展开全部行' }}</button>
+              >{{ showFullLines ? '只看修改处附近' : '展开全部行' }}</button>
             </div>
           </div>
 
           <div v-if="page.hasProtectedSection" class="cs-gentle-note">
             <UiIcon name="shield" size="sm" />
-            <span>你的「我的理解」手动保护区不受本次改动影响</span>
+            <span>你写的「我的理解」会原样保留，不受本次修改影响</span>
           </div>
 
           <div v-if="isDirtyBlocked" class="version-conflict-bar" role="alert">
@@ -252,7 +252,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
                 页面刚刚有新变动，为防覆盖你的编辑，本次未写入
               </strong>
               <span style="font-size:12px;color:var(--text-secondary);line-height:1.55;">
-                该文件已被外部程序（如 Obsidian）或其他整理更新。请点击「重新检查文件状态」核对磁盘现状；仅当外部修改已还原回原基线时才会重新解锁「采纳写入」，否则请「打开页面手动合并」或「丢弃此页改动」。
+                这篇笔记刚在外部（如 Obsidian）被改过。为避免覆盖你的修改，暂不能直接写入——请点「打开笔记手动合并」，或「放弃修改建议」。
               </span>
             </div>
             <div class="row-flex" style="flex:none;">
@@ -263,32 +263,32 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
                 @click="loadDetail(true)"
               >
                 <UiIcon name="refresh" size="sm" />
-                {{ rechecking ? '正在检查…' : '重新检查文件状态' }}
+                {{ rechecking ? '正在检查…' : '重新检查' }}
               </button>
               <button
                 type="button"
                 class="btn sm"
                 :disabled="Boolean(deciding)"
                 @click="handleOpenManualMerge"
-              >打开页面手动合并</button>
+              >打开笔记手动合并</button>
               <button
                 type="button"
                 class="btn danger-outline sm"
                 :disabled="Boolean(deciding)"
                 @click="decide('discard')"
-              >{{ deciding === 'discard' ? '正在丢弃…' : '丢弃此页改动' }}</button>
+              >{{ deciding === 'discard' ? '正在放弃…' : '放弃修改建议' }}</button>
             </div>
           </div>
 
           <div class="diff-pane-grid">
-            <section class="diff-doc-col" aria-label="当前页面内容（磁盘现状）">
+            <section class="diff-doc-col" aria-label="当前笔记内容">
               <div class="diff-doc-head">
-                <span>当前页面内容（磁盘现状）</span>
-                <span v-if="isDirtyBlocked" class="pill error">磁盘已有外部修改</span>
+                <span>当前笔记内容</span>
+                <span v-if="isDirtyBlocked" class="pill error">外部已修改</span>
                 <span v-else-if="!leftSource" class="pill">尚未创建</span>
               </div>
               <div v-if="!leftSource" class="hint" style="padding:14px 12px;">
-                （磁盘上尚未创建该文件，采纳后将新建此页）
+                （本地还没有这篇文件，确认后将新建此页）
               </div>
               <div v-else class="diff-code">
                 <template v-for="(row, idx) in leftRows" :key="`l-${idx}`">
@@ -311,10 +311,10 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
               </div>
             </section>
 
-            <section class="diff-doc-col" aria-label="采纳后的页面效果">
+            <section class="diff-doc-col" aria-label="确认写入后的效果">
               <div class="diff-doc-head">
-                <span>采纳后的页面效果</span>
-                <span class="pill accent">待确认方案</span>
+                <span>确认写入后的效果</span>
+                <span class="pill accent">AI 修改建议</span>
               </div>
               <div class="diff-code">
                 <template v-for="(row, idx) in rightRows" :key="`r-${idx}`">
@@ -341,27 +341,27 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
       </div>
 
       <div class="hud-foot">
-        <span class="hint">采纳后会生成关联子整理记录，随时可一键撤销。</span>
+        <span class="hint">确认写入后，随时可在「整理」页一键撤销。</span>
         <div class="row-flex">
           <button
             type="button"
             class="btn sm"
             :disabled="loading || Boolean(deciding) || !page"
             @click="decide('discard')"
-          >{{ deciding === 'discard' ? '正在丢弃…' : '丢弃此页改动' }}</button>
+          >{{ deciding === 'discard' ? '正在放弃…' : '放弃修改建议' }}</button>
           <button
             v-if="isDirtyBlocked"
             type="button"
             class="btn sm"
             :disabled="Boolean(deciding)"
             @click="handleOpenManualMerge"
-          >打开页面手动合并</button>
+          >打开笔记手动合并</button>
           <button
             type="button"
             class="btn primary sm"
             :disabled="loading || rechecking || Boolean(deciding) || !page || isDirtyBlocked"
             @click="decide('apply')"
-          >{{ deciding === 'apply' ? '正在写入…' : '采纳写入' }}</button>
+          >{{ deciding === 'apply' ? '正在写入…' : '确认写入' }}</button>
         </div>
       </div>
     </div>

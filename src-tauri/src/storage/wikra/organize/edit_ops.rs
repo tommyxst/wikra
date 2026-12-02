@@ -296,7 +296,7 @@ fn number(reference: &str, prefix: char) -> Option<usize> {
         .checked_sub(1)
 }
 
-fn safe_title(title: &str) -> String {
+pub(super) fn safe_title(title: &str) -> String {
     let name: String = tidy(title, 100)
         .chars()
         .filter(|ch| !ch.is_control() && !"<>:\"/\\|?*[]#^".contains(*ch))
@@ -791,7 +791,7 @@ fn normalize(
                             value: value.to_owned(),
                         })
                     } else {
-                        Err("别名缺少逐字依据或已被其他页面使用")
+                        Err("原文中未出现该别名，或已被其他笔记使用")
                     }
                 }
                 Err(_) => Err("模型操作格式不符合契约"),

@@ -31,15 +31,15 @@ impl SuggestionPlan {
                 MetadataField::Type,
                 "doctype",
                 inferred_type(config, path),
-                "所属目录只对应一种知识页类型",
-                "未自动推断类型（需人工按页补充）",
+                "根据所在文件夹自动识别类型",
+                "未自动填写类型（该文件夹含多种笔记）",
             ),
             (
                 MetadataField::Created,
                 "createdat",
                 filename_date(path),
-                "采用文件名开头的公历日期",
-                "无可推断日期（留空，不采用文件修改时间）",
+                "从文件名开头的日期提取",
+                "未自动填写日期（文件名不含日期）",
             ),
         ] {
             if !frontmatter.keys.contains(field.key()) && !frontmatter.keys.contains(alias) {
@@ -156,9 +156,12 @@ impl Storage {
                 Err(reason) => {
                     let (label, detail) = match reason {
                         "unclosed_block" => {
-                            ("存在未闭合区块", "请先检查元信息、代码围栏或人工保护标记")
+                            ("有未闭合的语法块", "请先检查页头属性、代码块或保护标记")
                         }
-                        "managed_false" => ("页面由人工维护", "页面已关闭 Wikra 托管"),
+                        "managed_false" => (
+                            "已设为手动维护",
+                            "页头设置了 wikra-managed: false，由你手动维护",
+                        ),
                         _ => ("元信息结构较复杂", "请手工编辑以保留现有 YAML 结构"),
                     };
                     view.skipped.push(MetadataSkippedPageDto {
@@ -189,7 +192,7 @@ impl Storage {
         let read_config = |conn: &Connection| LoadedVaultConfig::load(files, Some(conn), &capture);
         let loaded = read_config(&tx);
         if loaded.revision != config_revision || loaded.status.needs_repair() {
-            return Err(conflict(STAGE, "目录角色已变更，请重新体检"));
+            return Err(conflict(STAGE, "文件夹设置已变化，请重新扫描"));
         }
         let config = &loaded.config;
         let mut requested = BTreeMap::new();
@@ -266,7 +269,7 @@ impl Storage {
         }
         let latest = read_config(&tx);
         if latest.revision != config_revision || latest.config != *config {
-            return Err(conflict(STAGE, "目录角色已变更，请重新体检"));
+            return Err(conflict(STAGE, "文件夹设置已变化，请重新扫描"));
         }
         let id = Self::commit_metadata_batch(tx, edits)?;
         Ok(MetadataBackfillApplyResultDto {
@@ -282,7 +285,7 @@ fn page_changed(path: &str) -> StorageError {
         STAGE,
         None,
         true,
-        format!("页面「{path}」已变更或不可补齐，请重新体检"),
+        format!("页面「{path}」刚被修改过，请点「重新扫描」后再试"),
         "",
     )
 }

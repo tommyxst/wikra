@@ -278,7 +278,7 @@ impl VaultConfig {
                 .is_some_and(|&zone| zone != Zone::Raw)
                 || self.classify(path) != Zone::Raw
             {
-                return Err(invalid(format!("原料目录角色冲突：{path}")));
+                return Err(invalid(format!("这处原文文件夹与其他用途冲突：{path}")));
             }
         }
         for dir in [
@@ -303,7 +303,9 @@ impl VaultConfig {
             .chain(self.new_page_dir.as_deref())
         {
             if self.classify(dir) != Zone::Wiki {
-                return Err(invalid(format!("新页落点应位于知识区：{dir}")));
+                return Err(invalid(format!(
+                    "新页面的存放位置应位于知识页文件夹内：{dir}"
+                )));
             }
         }
         let mut meta = vec![SKILL_PATH];
@@ -322,7 +324,9 @@ impl VaultConfig {
                     || !path.to_lowercase().ends_with(".md")
                     || meta.iter().any(|previous| same_path(path, previous))
                 {
-                    return Err(invalid(format!("元文件路径冲突或分区无效：{path}")));
+                    return Err(invalid(format!(
+                        "总目录或整理日志的存放位置重叠，或不在知识页文件夹内：{path}"
+                    )));
                 }
                 meta.push(path);
             }
@@ -488,7 +492,9 @@ pub(crate) fn normalize_path(path: &str) -> io::Result<String> {
             .iter()
             .any(|dir| segment.eq_ignore_ascii_case(dir))
         {
-            return Err(invalid(format!("不可配置应用状态目录：{segment}")));
+            return Err(invalid(format!(
+                "不能使用 Wikra 的内部数据文件夹：{segment}"
+            )));
         }
         segments.push(segment);
     }

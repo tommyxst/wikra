@@ -118,7 +118,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
       </div>
       <div class="modal-body">
         <p style="font-size:13px;color:var(--text-secondary);">
-          Wikra 是独立通用的本地个人知识工作台，所有笔记都以标准 Markdown 保存在你指定的文件夹中。你可以一键新建标准库，或零搬迁打开已有 Obsidian 目录。
+          Wikra 是本地个人知识工作台，所有笔记都以标准 Markdown 保存在你指定的文件夹中。你可以一键新建标准库，或直接打开已有的 Obsidian 文件夹。
         </p>
 
         <div class="onboarding-card-grid">
@@ -134,7 +134,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           </div>
 
           <div class="setting-card">
-            <span class="pill" style="align-self:flex-start;">零搬迁兼容</span>
+            <span class="pill" style="align-self:flex-start;">原样打开，不改原文件</span>
             <strong>打开已有 Obsidian 目录</strong>
             <p style="font-size:12px;color:var(--text-secondary);">
               不移动、不改写你原有笔记；工作台状态独立存于 <span class="mono">.wikra/</span>。
@@ -146,10 +146,10 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
         </div>
 
         <details style="font-size:12px;color:var(--text-secondary);">
-          <summary style="cursor:pointer;">手动输入目录路径与随手记子目录</summary>
+          <summary style="cursor:pointer;">手动输入文件夹路径与随手记子目录</summary>
           <div class="form-grid" style="margin-top:10px;">
             <div class="field full">
-              <label for="ob-inline-root">知识库绝对路径</label>
+              <label for="ob-inline-root">本地文件夹完整路径</label>
               <input id="ob-inline-root" v-model="customRoot" type="text" placeholder="例如：D:\Notes\my-wikra-vault">
             </div>
             <div class="field full">
@@ -183,7 +183,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
       </div>
       <div class="modal-body">
         <p style="font-size:13px;color:var(--text-secondary);">
-          独立通用的本地 Markdown 知识工作台，100% 兼容 Obsidian 文件格式。你可以新建空白知识库，或零搬迁直接打开已有 Obsidian 目录。
+          本地 Markdown 知识工作台，100% 兼容 Obsidian 文件格式。你可以新建空白知识库，或直接打开已有的 Obsidian 文件夹。
         </p>
 
         <div class="onboarding-card-grid">
@@ -199,7 +199,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           </div>
 
           <div class="setting-card">
-            <span class="pill" style="align-self:flex-start;">零搬迁兼容</span>
+            <span class="pill" style="align-self:flex-start;">原样打开，不改原文件</span>
             <strong>打开已有 Obsidian 目录</strong>
             <p style="font-size:12px;color:var(--text-secondary);">
               不移动、不修改你原有笔记；配置独立存于 <span class="mono">.wikra/</span>。
@@ -211,10 +211,10 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
         </div>
 
         <details style="font-size:12px;color:var(--text-secondary);">
-          <summary style="cursor:pointer;">手动输入目录路径与随手记子目录</summary>
+          <summary style="cursor:pointer;">手动输入文件夹路径与随手记子目录</summary>
           <div class="form-grid" style="margin-top:10px;">
             <div class="field full">
-              <label for="ob-modal-root">知识库绝对路径</label>
+              <label for="ob-modal-root">本地文件夹完整路径</label>
               <input id="ob-modal-root" v-model="customRoot" type="text" placeholder="例如：D:\Notes\my-wikra-vault">
             </div>
             <div class="field full">

@@ -68,7 +68,7 @@ const LocalImage = defineComponent({
       }
       const note = isSafeRelative(props.src)
         ? (failed.value ? '本地图片无法加载' : '正在加载本地图片…')
-        : '已阻止自动外链加载'
+        : '为保护隐私未自动加载网络图片'
       return imagePlaceholder(props.src, props.alt, note)
     }
   },

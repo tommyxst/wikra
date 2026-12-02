@@ -1,8 +1,10 @@
-use std::io::Read;
-use std::net::{IpAddr, ToSocketAddrs};
+use std::io::{self, Read};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reqwest::blocking::{Client, Response};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, LOCATION};
 use tauri::Url;
 
@@ -20,35 +22,32 @@ pub(super) struct Article {
 pub(super) fn fetch(url: &Url) -> Option<Article> {
     fetch_with(url, |url, remaining| {
         let host = url.host_str()?.trim_matches(['[', ']']);
-        let hostname = host.trim_end_matches('.');
-        if host.parse::<IpAddr>().is_err()
-            && (!hostname.contains('.')
-                || hostname.ends_with(".localhost")
-                || hostname.ends_with(".local")
-                || hostname.ends_with(".home.arpa"))
-        {
+        if !public_host(host) {
             return None;
         }
-        let addresses: Vec<_> = (host, url.port_or_known_default()?)
-            .to_socket_addrs()
-            .ok()?
-            .collect();
-        if addresses.is_empty()
-            || addresses
-                .iter()
-                .any(|address| !public_address(address.ip()))
-        {
-            return None;
-        }
-        let client = Client::builder()
-            .no_proxy()
-            .resolve_to_addrs(host, &addresses)
+        let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5).min(remaining))
             .timeout(remaining)
-            .user_agent("Wikra")
-            .build()
-            .ok()?;
+            .user_agent("Wikra");
+        if host.parse::<IpAddr>().is_err() {
+            let addresses: Vec<_> = (host, 0)
+                .to_socket_addrs()
+                .map(Iterator::collect)
+                .unwrap_or_default();
+            if addresses
+                .iter()
+                .any(|address| !public_dns_address(address.ip()))
+            {
+                return None;
+            }
+            // Reqwest uses this resolver for a direct connection; an HTTP proxy receives the hostname.
+            builder = builder.dns_resolver(Arc::new(ArticleDns {
+                host: host.to_owned(),
+                addresses,
+            }));
+        }
+        let client = builder.build().ok()?;
         client
             .get(url.clone())
             .header(
@@ -58,6 +57,54 @@ pub(super) fn fetch(url: &Url) -> Option<Article> {
             .send()
             .ok()
     })
+}
+
+struct ArticleDns {
+    host: String,
+    addresses: Vec<SocketAddr>,
+}
+
+impl Resolve for ArticleDns {
+    fn resolve(&self, name: Name) -> Resolving {
+        if name
+            .as_str()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(self.host.trim_end_matches('.'))
+        {
+            let addresses = self.addresses.clone();
+            return Box::pin(async move {
+                if addresses.is_empty() {
+                    return Err(io::Error::other("article host did not resolve locally").into());
+                }
+                Ok(Box::new(addresses.into_iter()) as Addrs)
+            });
+        }
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            // Other names here are the user's configured proxy, whose address can be local.
+            let addresses =
+                tauri::async_runtime::spawn_blocking(move || (host.as_str(), 0).to_socket_addrs())
+                    .await??;
+            Ok(Box::new(addresses) as Addrs)
+        })
+    }
+}
+
+fn public_host(host: &str) -> bool {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return public_address(ip);
+    }
+    let host = host.trim_end_matches('.');
+    host.contains('.')
+        && host != "home.arpa"
+        && ![".localhost", ".local", ".home.arpa"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+}
+
+fn public_dns_address(address: IpAddr) -> bool {
+    public_address(address)
+        || matches!(address, IpAddr::V4(ip) if matches!(ip.octets(), [198, 18..=19, ..]))
 }
 
 fn fetch_with(
@@ -450,6 +497,29 @@ mod tests {
     use std::net::TcpListener;
 
     use super::*;
+    use crate::memory::tests::mock_http_response;
+
+    #[test]
+    fn http_proxy_receives_the_hostname_even_when_local_dns_has_no_answer() {
+        let host = "www.example.invalid";
+        let (proxy, server) = mock_http_response(1, |request| {
+            assert_eq!(request.target, "http://www.example.invalid/article");
+            (200, "text/plain", "本地代理夹具".to_owned())
+        });
+        let client = Client::builder()
+            .proxy(reqwest::Proxy::http(proxy.as_str()).unwrap())
+            .dns_resolver(Arc::new(ArticleDns {
+                host: host.to_owned(),
+                addresses: vec![],
+            }))
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let url = Url::parse(&format!("http://{host}/article")).unwrap();
+        let article = fetch_with(&url, |url, _| client.get(url.clone()).send().ok()).unwrap();
+        assert_eq!(article.body, "本地代理夹具");
+        server.join().unwrap();
+    }
 
     #[test]
     fn reqwest_extracts_article_and_degrades_http_login_and_empty_bodies() {
@@ -516,8 +586,20 @@ mod tests {
             "::ffff:172.16.0.1",
             "fe80::1",
         ] {
-            assert!(!public_address(address.parse().unwrap()), "{address}");
+            assert!(!public_host(address), "{address}");
+            assert!(!public_dns_address(address.parse().unwrap()), "{address}");
         }
+        for host in [
+            "localhost",
+            "example.local",
+            "internal.home.arpa.",
+            "home.arpa",
+            "198.18.0.12",
+        ] {
+            assert!(!public_host(host), "{host}");
+        }
+        assert!(public_host("www.example.com"));
+        assert!(public_dns_address("198.18.0.12".parse().unwrap()));
         assert!(public_address("8.8.8.8".parse().unwrap()));
         assert!(public_address("2606:4700:4700::1111".parse().unwrap()));
     }

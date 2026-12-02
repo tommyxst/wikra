@@ -93,12 +93,14 @@ const bufferCount = computed(() => props.overview?.bufferQueue.length || 0)
 const externalModifiedMap = ref<Record<string, boolean>>({})
 
 const pendingReviews = computed<PendingPageReview[]>(() => {
+  const openConflictIds = new Set(openConflicts.value.map((c) => c.id))
   const result: PendingPageReview[] = []
   for (const cs of changesets.value) {
     if (cs.status === 'reverted') continue
     const byPath = new Map<string, ChangesetOp[]>()
     for (const op of cs.ops || []) {
       if (op.outcome !== 'pending_review') continue
+      if (op.conflictId && openConflictIds.has(op.conflictId)) continue
       const list = byPath.get(op.targetPath) || []
       list.push(op)
       byPath.set(op.targetPath, list)
@@ -119,7 +121,7 @@ const pendingReviews = computed<PendingPageReview[]>(() => {
         title,
         ops,
         reasons: Array.from(reasonSet),
-        summaryText: uniqueLabels.join(' · ') || '包含待确认改动',
+        summaryText: uniqueLabels.join(' · ') || '包含待确认修改',
       })
     }
   }
@@ -130,9 +132,9 @@ const totalPriorityCount = computed(() => openConflicts.value.length + pendingRe
 const priorityPillText = computed(() => {
   const c = openConflicts.value.length
   const p = pendingReviews.value.length
-  if (c > 0 && p > 0) return `${c} 处冲突 · ${p} 篇待审`
-  if (c > 0) return `${c} 处冲突`
-  if (p > 0) return `${p} 篇待审`
+  if (c > 0 && p > 0) return `${c} 处分歧 · ${p} 篇建议`
+  if (c > 0) return `${c} 处分歧`
+  if (p > 0) return `${p} 篇建议`
   return '已全部确认'
 })
 
@@ -191,7 +193,7 @@ const canRunMetadataBackfill = computed(
 
 const metadataBtnLabel = computed(() => {
   const n = props.metadataPendingCount
-  return typeof n === 'number' && n > 0 ? `元信息体检 (${n})` : '元信息体检'
+  return typeof n === 'number' && n > 0 ? `补全页面属性 (${n})` : '补全页面属性'
 })
 
 const wikiFolders = computed(() => {
@@ -345,8 +347,8 @@ async function applySafeBatchFix() {
     const res = await api.applyLintFix(props.session, ids)
     emit('lintUpdated', res.report)
     const parts: string[] = []
-    if (res.changeset) parts.push(`已生成可撤销整理记录`)
-    if (res.indexRebuilt) parts.push(`已同步知识库目录页`)
+    if (res.changeset) parts.push(`已修复，随时可撤销`)
+    if (res.indexRebuilt) parts.push(`已更新总目录页`)
     emit('toast', parts.length ? `安全修复完成：${parts.join('，')}` : '已完成安全项修复')
   } catch (err) {
     lintActionError.value = parseAppError(err)
@@ -365,7 +367,7 @@ async function applySingleLintFix(finding: LintFinding) {
     emit(
       'toast',
       res.indexRebuilt && !res.changeset
-        ? '已重新生成目录页托管区块'
+        ? '已更新知识库总目录'
         : `已修复「${lintRuleLabel(finding.rule)}」，支持在右侧一键撤销`,
     )
   } catch (err) {
@@ -396,7 +398,7 @@ async function undismissLint(finding: LintFinding) {
     await api.undismissSuggestion(props.session, finding.id)
     localDismissedOverrides.value = { ...localDismissedOverrides.value, [finding.id]: false }
     emit('refreshLint')
-    emit('toast', '已恢复该条体检提示')
+    emit('toast', '已恢复该条检查提醒')
   } catch (err) {
     lintActionError.value = parseAppError(err)
   }
@@ -453,8 +455,8 @@ async function startSemanticLint() {
     emit(
       'toast',
       findings.length > 0
-        ? `定向语义体检完成，发现 ${findings.length} 处疑似重复或分歧`
-        : '定向语义体检完成，未发现明显重复或观点冲突',
+        ? `查重与找矛盾完成，发现 ${findings.length} 处疑似重复或分歧`
+        : '查重与找矛盾完成，未发现明显重复或观点分歧',
     )
   } catch (err) {
     semanticError.value = parseAppError(err)
@@ -584,7 +586,7 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
             <div class="ops-card-head">
               <div class="ops-card-title">
                 <UiIcon name="conflict" />
-                <span>需要你确认的冲突与待审改动</span>
+                <span>需要你确认的分歧与修改建议</span>
                 <span class="pill" :class="totalPriorityCount > 0 ? 'warning' : 'success'">
                   {{ priorityPillText }}
                 </span>
@@ -596,11 +598,11 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
               <div v-for="c in openConflicts" :key="`conflict-${c.id}`" class="ops-row">
                 <div class="ops-row-main">
                   <div class="row-flex">
-                    <span class="pill warning">观点冲突</span>
+                    <span class="pill warning">观点分歧</span>
                     <span class="ops-row-title">{{ c.topic }}</span>
                   </div>
                   <span class="ops-row-desc">
-                    {{ c.currentLabel || '原有结论' }} 与 {{ c.incomingLabel || '新来源' }} 存在分歧，确认以哪条为准。
+                    {{ c.currentLabel || '原有说法' }} 与 {{ c.incomingLabel || '新来源' }} 不一致，请确认以哪条为准。
                   </span>
                 </div>
                 <div class="ops-row-actions">
@@ -616,7 +618,7 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
               <div v-for="item in pendingReviews" :key="item.key" class="ops-row">
                 <div class="ops-row-main">
                   <div class="row-flex">
-                    <span class="pill accent">待审改动</span>
+                    <span class="pill accent">修改建议</span>
                     <span class="ops-row-title">{{ item.title }}</span>
                     <span v-for="reason in item.reasons" :key="reason" class="pill warning">
                       {{ reason }}
@@ -639,14 +641,14 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
 
             <div v-else class="ops-row">
               <div class="ops-row-main">
-                <span class="ops-row-title">当前没有观点冲突或待审改动，知识库保持一致</span>
+                <span class="ops-row-title">当前没有需要确认的分歧或修改建议</span>
                 <span class="ops-row-desc">
                   <template v-if="lastResolvedConflict">
                     上次确认：《{{ lastResolvedConflict.topic }}》· {{ conflictStatusLabels[lastResolvedConflict.status] }}
                     <template v-if="lastResolvedConflict.resolutionNote">（{{ lastResolvedConflict.resolutionNote }}）</template>。
                   </template>
                   <template v-else>
-                    后台整理仅在发现明显观点分歧、核心页变动或替换章节时请你确认。
+                    后台整理仅在发现观点分歧、核心页变动或替换章节时请你确认。
                   </template>
                 </span>
               </div>
@@ -665,14 +667,14 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
             <div class="ops-card-head">
               <div class="ops-card-title">
                 <UiIcon name="shield" />
-                <span>知识库体检</span>
+                <span>链接与引用检查</span>
                 <span
                   v-if="lintReport"
                   class="pill"
                   :class="lintErrorCount > 0 ? 'error' : lintWarnCount > 0 ? 'warning' : 'success'"
                 >
                   {{ lintErrorCount === 0 && lintWarnCount === 0
-                    ? '未发现异常'
+                    ? '未发现问题'
                     : `${lintErrorCount} 项错误 · ${lintWarnCount} 项提醒` }}
                 </span>
               </div>
@@ -681,7 +683,7 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
                   type="button"
                   class="btn sm"
                   :disabled="!canRunMetadataBackfill"
-                  :title="canRunMetadataBackfill ? '检查知识目录页头缺失的页面类型与创建日期' : '请先配置知识目录后再执行元信息体检'"
+                  :title="canRunMetadataBackfill ? '检查知识页开头缺失的类型与创建日期' : '请先设置知识页文件夹后再补全页面属性'"
                   @click="emit('openMetadataBackfill')"
                 >{{ metadataBtnLabel }}</button>
                 <button
@@ -705,13 +707,13 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
 
             <!-- Single-page filter bar when jumped from WikiDocumentView -->
             <div v-if="filterPagePath" class="lint-page-filter-bar">
-              <span>正在查看《{{ filterPageTitle }}》的体检项</span>
+              <span>正在查看《{{ filterPageTitle }}》的检查项</span>
               <button type="button" class="btn sm" @click="emit('clearLintFilter')">查看全库</button>
             </div>
 
             <!-- 3-state filter capsules -->
             <div class="lint-filter-row">
-              <div class="lint-filter-pills" role="tablist" aria-label="体检项筛选">
+              <div class="lint-filter-pills" role="tablist" aria-label="检查项筛选">
                 <button
                   type="button"
                   role="tab"
@@ -818,15 +820,15 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
                   {{ filterPagePath ? '这篇知识页当前没有需要处理的错误或提醒。' : '当前没有需要关注的错误或提醒，知识库结构健康。' }}
                 </template>
                 <template v-else-if="lintTab === 'all'">
-                  当前范围未检出任何体检项。
+                  当前范围未检出任何问题。
                 </template>
                 <template v-else>
-                  当前没有已忽略的体检提示。
+                  当前没有已忽略的检查提醒。
                 </template>
               </p>
 
               <div v-if="lintTab === 'attention' && foldedInfoCount > 0" class="lint-collapsed-note">
-                <span>已折叠 {{ foldedInfoCount }} 项低优先级建议（如单薄页、未关联页），切至「全部」可查看</span>
+                <span>已折叠 {{ foldedInfoCount }} 项低优先级建议（如内容较少、未关联页），切至「全部」可查看</span>
                 <button type="button" class="btn quiet xs" @click="lintTab = 'all'">查看全部</button>
               </div>
             </div>
@@ -835,8 +837,8 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
             <div class="l2-zone">
               <div class="row-between">
                 <div class="row-flex">
-                  <strong style="font-size:13px;">定向语义体检</strong>
-                  <span class="hint">按需深度排查重复页面与潜在观点分歧</span>
+                  <strong style="font-size:13px;">AI 查重与找矛盾</strong>
+                  <span class="hint">按需排查重复页面与潜在观点分歧</span>
                 </div>
                 <button
                   type="button"
@@ -847,14 +849,14 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
               </div>
 
               <div class="row-flex">
-                <div class="lint-filter-pills" role="radiogroup" aria-label="语义体检范围">
+                <div class="lint-filter-pills" role="radiogroup" aria-label="AI 检查范围">
                   <button
                     type="button"
                     :disabled="!activeWikiPath"
-                    :title="activeWikiPath ? '扫描当前知识页及直接关联的相邻页面' : '请先打开一篇知识页'"
+                    :title="activeWikiPath ? '检查当前知识页及直接关联的页面' : '请先打开一篇知识页'"
                     :class="{ active: semanticScopeKind === 'page' }"
                     @click="activeWikiPath && (semanticScopeKind = 'page')"
-                  >当前页邻域</button>
+                  >当前页及关联页</button>
                   <button
                     type="button"
                     :class="{ active: semanticScopeKind === 'recent' }"
@@ -863,7 +865,7 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
                   <button
                     type="button"
                     :disabled="wikiFolders.length === 0"
-                    :title="wikiFolders.length > 0 ? '按指定知识目录扫描' : '请先配置知识目录'"
+                    :title="wikiFolders.length > 0 ? '按指定知识页文件夹检查' : '请先设置知识页文件夹'"
                     :class="{ active: semanticScopeKind === 'folder' }"
                     @click="wikiFolders.length > 0 && (semanticScopeKind = 'folder')"
                   >指定文件夹</button>
@@ -884,23 +886,21 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
               <div class="l2-budget-strip">
                 <div style="flex:1 1 240px;min-width:0;display:flex;flex-direction:column;gap:2px;">
                   <template v-if="semanticPreviewLoading">
-                    <span class="hint">正在本地估算扫描页数与候选对…</span>
+                    <span class="hint">正在本地估算需要检查的笔记与字数…</span>
                   </template>
                   <template v-else-if="semanticPreview">
                     <span>
-                      预计扫描 <strong>{{ semanticPreview.pageCount }}</strong> 篇页面 ·
-                      筛出 <strong>{{ semanticPreview.pairCount }}</strong> 组候选对 ·
-                      约 <strong>{{ semanticPreview.estimatedChars }}</strong> 字 ·
+                      预计检查 <strong>{{ semanticPreview.pageCount }}</strong> 篇笔记（比对 <strong>{{ semanticPreview.pairCount }}</strong> 组相似内容，约 <strong>{{ semanticPreview.estimatedChars }}</strong> 字）·
                       模型：{{ semanticPreview.modelAlias || '当前配置模型' }}
                     </span>
                     <span class="hint">
                       {{ semanticPreview.pairCount === 0
-                        ? '当前范围内未筛出需要深度比对的相似页面'
-                        : '仅发送候选摘录，确认后才调用模型' }}
+                        ? '当前范围内没有需要比对的相似笔记'
+                        : '只发送相关摘录，点「开始检查」后才会调用模型' }}
                     </span>
                   </template>
                   <template v-else>
-                    <span class="hint">选择范围后可查看预估扫描页数与字数</span>
+                    <span class="hint">选择范围后可查看预估检查页数与字数</span>
                   </template>
                 </div>
 
@@ -909,7 +909,7 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
                   class="btn primary sm"
                   :disabled="semanticRunning || semanticPreviewLoading || !semanticPreview || semanticPreview.pairCount === 0"
                   @click="startSemanticLint"
-                >{{ semanticRunning ? '正在体检…' : '确认开始语义体检' }}</button>
+                >{{ semanticRunning ? '正在检查…' : '开始检查' }}</button>
               </div>
 
               <ErrorNotice v-if="semanticError" :error="semanticError" />
@@ -927,7 +927,7 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
                         class="btn primary sm"
                         :disabled="escalatingId === item.id"
                         @click="escalateToConflict(item)"
-                      >{{ escalatingId === item.id ? '处理中…' : '转为冲突' }}</button>
+                      >{{ escalatingId === item.id ? '处理中…' : '加入分歧待确认' }}</button>
                       <button
                         type="button"
                         class="btn quiet sm"
@@ -960,7 +960,7 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
               </div>
 
               <p v-else-if="semanticRanOnce && !semanticRunning" class="hint">
-                本次定向语义体检已完成，未发现明显重复内容或观点冲突。
+                本次检查已完成，未发现明显重复内容或观点分歧。
               </p>
             </div>
           </section>
@@ -1019,15 +1019,15 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
                     v-if="cs.parentId"
                     type="button"
                     class="pill info cs-parent-link"
-                    title="定位并高亮来源整理批次"
+                    title="查看对应的原始整理记录"
                     @click="locateChangeset(cs.parentId)"
-                  >由待审确认生成 · 关联 #{{ shortChangesetId(cs.parentId) }}</button>
+                  >确认修改建议后写入 · 来自 #{{ shortChangesetId(cs.parentId) }}</button>
                 </div>
 
                 <div v-if="cs.note" class="hint">{{ cs.note }}</div>
 
                 <div v-if="cs.droppedClaims > 0" class="cs-gentle-note">
-                  已跳过 {{ cs.droppedClaims }} 条不符原文的结论（未写入知识库）
+                  已自动过滤 {{ cs.droppedClaims }} 条在原文中找不到原话出处的总结（未写入知识库）
                 </div>
 
                 <div v-if="cs.ops.length" class="editop-list">
@@ -1076,7 +1076,7 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
                       type="button"
                       class="btn sm"
                       @click="locateChangeset(cid)"
-                    >定位子批次 #{{ shortChangesetId(cid) }}</button>
+                    >查看后续确认记录 #{{ shortChangesetId(cid) }}</button>
                   </div>
                 </div>
 

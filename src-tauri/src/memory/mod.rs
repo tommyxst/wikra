@@ -32,6 +32,7 @@ pub(crate) struct MemoryHit {
 }
 
 pub(crate) trait MemoryProvider: Send + Sync {
+    #[cfg(test)]
     fn provider_id(&self) -> &'static str;
     fn health_check(&self) -> Result<MemoryHealth, AppError>;
     fn upsert_daily_note(
@@ -118,6 +119,7 @@ impl OpenVikingProvider {
 }
 
 impl MemoryProvider for OpenVikingProvider {
+    #[cfg(test)]
     fn provider_id(&self) -> &'static str {
         "openviking"
     }

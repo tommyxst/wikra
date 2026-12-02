@@ -269,8 +269,8 @@ export type CitationKind = 'local' | 'ov_memory' | 'ov_resource'
 
 export const citationKindLabels: Record<CitationKind, string> = {
   local: '[本地]',
-  ov_memory: '[OV记忆]',
-  ov_resource: '[OV资源]',
+  ov_memory: '[OpenViking 记忆]',
+  ov_resource: '[OpenViking 原文]',
 }
 
 export type CitationItem = {
@@ -327,10 +327,10 @@ export type ChatTurn = {
 }
 
 export const conflictStatusLabels: Record<ConflictStatus, string> = {
-  open: '待解决',
-  keep_current: '保留当前',
-  accept_incoming: '采纳新记录',
-  keep_both: '保留双方',
+  open: '待确认',
+  keep_current: '保留现有说法',
+  accept_incoming: '改用新说法',
+  keep_both: '两种说法都保留',
 }
 
 export const conflictStatusTone: Record<ConflictStatus, string> = {
@@ -742,41 +742,6 @@ export interface TeachbackTurn {
   suggestedInsight: string | null
 }
 
-export interface GraphNode {
-  id: string
-  title: string
-  zone: VaultZone
-  folder: string
-  docType: string
-  degree: number
-  isHub: boolean
-  isOrphan: boolean
-}
-
-export interface GraphEdge {
-  id: string
-  from: string
-  to: string
-  kind: 'link' | 'citation'
-  label: string
-  snippet: string
-}
-
-export interface GraphGap {
-  id: string
-  title: string
-  reason: string
-  question: string
-  fromPath: string
-  toPath: string
-}
-
-export interface KnowledgeGraph {
-  nodes: GraphNode[]
-  edges: GraphEdge[]
-  gaps: GraphGap[]
-}
-
 export interface GlobalSearchHit {
   kind: 'wiki' | 'raw' | 'citation'
   kindLabel: '知识页' | '随手笔记' | '收藏原文' | '原文引文' | string
@@ -927,3 +892,73 @@ export interface MetadataBackfillApplyResult {
   updatedCount: number
 }
 
+// ============================================================================
+// Wikra Overview Home Contracts
+// ============================================================================
+
+export interface OverviewRawSource {
+  path: string
+  name: string
+  kind: 'note' | 'clip'
+  kindLabel: string
+}
+
+export interface OverviewLinkedPage {
+  path: string
+  title: string
+  shortTitle: string
+}
+
+export interface OverviewQuote {
+  text: string
+  sourceLabel: string
+  rawPath: string | null
+  verified: boolean
+}
+
+export interface OverviewCard {
+  path: string
+  code: string
+  docType: string
+  typeLabel: string
+  zone: 'wiki' | 'human'
+  folder: string
+  title: string
+  summary: string
+  updatedAt: string | null
+  citationCount: number
+  hasConflict: boolean
+  pendingConflictIds: string[]
+  rawSources: OverviewRawSource[]
+  links: OverviewLinkedPage[]
+  quote: OverviewQuote | null
+}
+
+export interface OverviewHeatmapDay {
+  date: string
+  weekday: number
+  isToday: boolean
+  isFuture: boolean
+  compiles: number
+  citations: number
+  dropped: number
+  level: 0 | 1 | 2 | 3 | 4
+}
+
+export interface OverviewMcpStatus {
+  ready: boolean
+  wikiFolderCount: number
+  rawAllowCount: number
+  mcpJsonSnippet: string
+}
+
+export interface WikraOverview {
+  wikiPageCount: number
+  rawFileCount: number
+  openConflictCount: number
+  pendingInboxCount: number
+  cards: OverviewCard[]
+  heatmap: OverviewHeatmapDay[]
+  totalCompiles18w: number
+  mcp: OverviewMcpStatus
+}

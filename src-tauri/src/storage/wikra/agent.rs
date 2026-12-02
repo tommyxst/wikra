@@ -115,7 +115,7 @@ impl Storage {
     ) -> Result<Vec<String>, StorageError> {
         let loaded = self.read_vault_config();
         if loaded.status.needs_repair() {
-            return Err(invalid(STAGE, "请先修复目录角色配置"));
+            return Err(invalid(STAGE, "请先修复文件夹用途设置"));
         }
         let mut config = loaded.config;
         let allowed = |folder: &str| config.classify(folder) == Zone::Raw;

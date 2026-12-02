@@ -53,7 +53,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
             class="btn sm"
             :disabled="busy"
             @click="emit('cancelItem', n.id)"
-          >移出本批</button>
+          >暂不整理这条</button>
         </div>
 
         <p v-if="!items.length" class="hint">当前待整理队列已清空。</p>
@@ -67,7 +67,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           class="btn primary sm"
           :disabled="busy"
           @click="emit('flushNow')"
-        >{{ busy ? '正在触发…' : '立即整理' }}</button>
+        >{{ busy ? '正在开始…' : '立即整理' }}</button>
       </div>
     </div>
   </div>

@@ -28,11 +28,11 @@ export function opKindLabel(op: string): string {
     case 'replace_section':
       return '替换章节'
     case 'add_link':
-      return '补双链'
+      return '添加关联链接'
     case 'set_frontmatter_key':
-      return '补别名'
+      return '补充别名'
     case 'fill_frontmatter':
-      return '补元信息'
+      return '更新页面属性'
     default:
       return '更新'
   }
@@ -74,9 +74,9 @@ export function pendingReasonLabel(reason: string): string {
   if (lower.includes('wikra-core') || lower.includes('decision') || r.includes('决策') || r.includes('核心')) return '核心决策页'
   if (lower.includes('conflict') || r.includes('冲突') || r.includes('分歧')) return '存在观点分歧'
   if (lower.includes('uncertain') || r.includes('不确定')) return '结论待核实'
-  if (lower.includes('thin') || r.includes('单薄')) return '单薄新页'
+  if (lower.includes('thin') || r.includes('单薄')) return '内容较少'
   if (lower.includes('heading') || lower.includes('h2') || r.includes('同名')) return '章节标题重复'
-  if (lower.includes('hash') || lower.includes('modified') || r.includes('变动')) return '来源变动'
+  if (lower.includes('hash') || lower.includes('modified') || r.includes('变动')) return '原文有改动'
   if (lower.includes('batch') || lower.includes('15') || r.includes('批量')) return '涉及页面较多'
   return r
 }
@@ -84,30 +84,30 @@ export function pendingReasonLabel(reason: string): string {
 export function lintRuleLabel(rule: string): string {
   switch (rule) {
     case 'broken_link':
-      return '断链'
+      return '失效链接'
     case 'missing_source':
     case 'quote_mismatch':
-      return '引文异常'
+      return '引用异常'
     case 'structure_blocked':
-      return '标记未闭合'
+      return '语法块未闭合'
     case 'broken_anchor':
-      return '锚点失效'
+      return '小节标题不存在'
     case 'ambiguous_name':
       return '重名链接'
     case 'stale_conflict_marker':
-      return '残留冲突标记'
+      return '旧冲突标记未清理'
     case 'index_drift':
-      return '目录页待同步'
+      return '总目录待更新'
     case 'orphan':
       return '尚未关联'
     case 'thin_page':
-      return '内容较单薄'
+      return '内容较少'
     case 'semantic_duplicate':
       return '疑似重复内容'
     case 'semantic_contradiction':
-      return '疑似观点冲突'
+      return '疑似观点分歧'
     default:
-      return '体检提醒'
+      return '检查提醒'
   }
 }
 
@@ -255,14 +255,14 @@ export function validateVaultRelPath(input: string): string | null {
   const segments = normalized.split('/').filter((s) => s.length > 0 && s !== '.')
   for (const seg of segments) {
     if (seg === '..') {
-      return '相对路径不能包含上级目录跳转（..）'
+      return '请填写知识库内部的文件夹路径，不能包含 ..'
     }
     const lower = seg.toLowerCase()
     if (lower === '.wikra' || lower === '.flash-marking-down') {
-      return '不能指向工作台内部状态目录'
+      return '不能使用软件自带的隐藏配置目录（.wikra）'
     }
     if (WIN_RESERVED_DEVICE_RE.test(seg)) {
-      return `路径段「${seg}」为系统保留名称，请换用其他目录名`
+      return `文件夹名「${seg}」是 Windows 系统保留字，请换个名字`
     }
   }
   return null

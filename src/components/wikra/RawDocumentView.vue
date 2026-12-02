@@ -35,7 +35,7 @@ function wikiTitle(path: string): string {
 <template>
   <div class="stage-body flush">
     <div v-if="loading && !doc" class="empty-stage">
-      <p>正在读取原始文件…</p>
+      <p>正在读取原文…</p>
     </div>
 
     <div v-else-if="error && !doc" class="empty-stage">
@@ -44,7 +44,7 @@ function wikiTitle(path: string): string {
 
     <div v-else-if="!doc" class="empty-stage">
       <UiIcon name="file" size="lg" />
-      <p>请选择一份原始文件进行阅读</p>
+      <p>请选择一份原文进行阅读</p>
     </div>
 
     <template v-else>
@@ -74,7 +74,7 @@ function wikiTitle(path: string): string {
             class="btn sm"
             :disabled="organizing"
             @click="emit('reorganize', doc.path)"
-          >{{ organizing ? '正在加入整理…' : '重新整理' }}</button>
+          >{{ organizing ? '正在整理…' : '重新整理' }}</button>
         </div>
       </div>
 
@@ -89,7 +89,7 @@ function wikiTitle(path: string): string {
 
           <div class="raw-origin-banner">
             <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
-              <span class="pill accent">{{ doc.typeLabel || '原始原件' }} · 只读原件</span>
+              <span class="pill accent">{{ doc.typeLabel || '原文' }} · 只读原文</span>
               <span v-if="doc.linkedWikiPaths.length > 0" style="color:var(--text-secondary);">
                 已整理进知识页：
                 <template v-for="(wp, i) in doc.linkedWikiPaths" :key="wp">
@@ -101,7 +101,7 @@ function wikiTitle(path: string): string {
               </span>
               <span v-else style="color:var(--muted);">尚未整理进知识页</span>
             </div>
-            <span style="font-size:11.5px;color:var(--muted);">原件只读保存，AI 整理绝不会改动原文</span>
+            <span style="font-size:11.5px;color:var(--muted);">原文只读保存，AI 整理绝不会改动原始内容</span>
           </div>
 
           <div class="prose">
