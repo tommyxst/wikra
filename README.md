@@ -10,6 +10,7 @@
 [![Vue](https://img.shields.io/badge/Vue-3.5%20%C2%B7%20TypeScript-42B883?style=flat-square)](package.json)
 [![SQLite](https://img.shields.io/badge/Index-SQLite%20FTS5-0F80CC?style=flat-square)](src-tauri/Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20Read--Only-6E56CF?style=flat-square)](src-tauri/src/mcp.rs)
+[![License: MIT](https://img.shields.io/badge/License-MIT-2EA043?style=flat-square)](LICENSE)
 
 [核心闭环](#核心闭环与工程底线) · [功能一览](#核心功能) · [目录约定](#知识库目录约定) · [只读 MCP](#只读-mcp-接入) · [本地构建](#本地构建与开发) · [架构与文档](#技术架构与文档) · [演进路线](#演进路线)
 
@@ -222,4 +223,4 @@ npm run tauri build -- --debug --no-bundle -- --locked
 
 ## License
 
-本仓库当前尚未附带 `LICENSE` 文件。在正式添加开源许可证之前，源码保留所有权利（All Rights Reserved）。
+本项目基于 [MIT License](LICENSE) 开源。
