@@ -36,6 +36,134 @@ pub(crate) struct IngestedClip {
     full: bool,
 }
 
+pub(crate) struct BrowserClipInput {
+    pub request_id: String,
+    pub url: String,
+    pub title: String,
+    pub markdown: String,
+    pub author: Option<String>,
+    pub published: Option<String>,
+    pub tags: Vec<String>,
+    pub note: Option<String>,
+    pub scope: String,
+}
+
+pub(crate) struct BrowserClipReceipt {
+    pub item: InboxItemDetailDto,
+    pub duplicated: bool,
+    pub stub_completed: bool,
+    pub previous_clip_date: Option<String>,
+}
+
+fn is_valid_request_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn sanitize_single_line_unbounded(value: &str) -> String {
+    value
+        .replace(['\r', '\n'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn yaml_quote(value: &str) -> String {
+    serde_json::to_string(&sanitize_single_line_unbounded(value))
+        .unwrap_or_else(|_| "\"\"".to_owned())
+}
+
+fn render_browser_clip_markdown(
+    title: &str,
+    url: &str,
+    author: Option<&str>,
+    published: Option<&str>,
+    created_date: &str,
+    tags: &[String],
+    note: Option<&str>,
+    markdown_body: &str,
+) -> String {
+    let clean_title = one_line(title);
+    let mut out = String::new();
+    out.push_str("---\n");
+    out.push_str(&format!("title: {}\n", yaml_quote(&clean_title)));
+    // Preserve full URL without 120-char truncation so source links and re-clip matching stay exact.
+    out.push_str(&format!("source: {}\n", yaml_quote(url)));
+    if let Some(author) = author.map(one_line).filter(|a| !a.is_empty()) {
+        // Plain text author avoids creating orphan [[wikilinks]] in L1 lint.
+        out.push_str(&format!("author: {}\n", yaml_quote(&author)));
+    }
+    if let Some(published) = published.map(one_line).filter(|p| !p.is_empty()) {
+        out.push_str(&format!("published: {}\n", yaml_quote(&published)));
+    }
+    out.push_str(&format!("created: {created_date}\n"));
+    let clean_tags: Vec<String> = tags
+        .iter()
+        .map(|t| one_line(t).trim_start_matches('#').trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if clean_tags.is_empty() {
+        out.push_str("tags:\n  - clippings\n");
+    } else {
+        out.push_str("tags:\n");
+        let mut seen = HashSet::new();
+        for tag in clean_tags {
+            if seen.insert(tag.to_lowercase()) {
+                out.push_str(&format!("  - {}\n", yaml_quote(&tag)));
+            }
+        }
+    }
+    out.push_str("---\n\n");
+    out.push_str(&format!("# {}\n\n", clean_title));
+    if let Some(note) = note.map(str::trim).filter(|n| !n.is_empty()) {
+        for (idx, line) in note.lines().enumerate() {
+            if idx == 0 {
+                out.push_str(&format!("> 批注：{}\n", line.trim_end()));
+            } else {
+                out.push_str(&format!("> {}\n", line.trim_end()));
+            }
+        }
+        out.push('\n');
+    }
+    let trimmed_body = markdown_body.trim();
+    // Avoid duplicating top H1 if Defuddle/extractor included the exact same heading.
+    let expected_h1 = format!("# {}", clean_title);
+    let body_without_dup_h1 = trimmed_body
+        .lines()
+        .next()
+        .filter(|first| first.trim() == expected_h1)
+        .map(|first| trimmed_body[first.len()..].trim_start())
+        .unwrap_or(trimmed_body);
+    out.push_str(body_without_dup_h1);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn extract_clip_note(markdown: &str) -> Option<String> {
+    let mut lines = Vec::new();
+    let mut collecting = false;
+    for line in markdown.lines() {
+        if !collecting {
+            if let Some(rest) = line.strip_prefix("> 批注：") {
+                collecting = true;
+                lines.push(rest.trim_end().to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("> ") {
+            lines.push(rest.trim_end().to_owned());
+        } else if line.trim() == ">" {
+            lines.push(String::new());
+        } else {
+            break;
+        }
+    }
+    let joined = lines.join("\n").trim().to_owned();
+    (!joined.is_empty()).then_some(joined)
+}
+
 pub(crate) fn prepare_clip(
     input: String,
     title_hint: Option<String>,
@@ -293,6 +421,143 @@ fn insert_paragraphs(
     Ok(())
 }
 
+pub(super) fn sync_edited_inbox_item(
+    tx: &Connection,
+    path: &str,
+    body: &str,
+) -> Result<(), StorageError> {
+    let existing: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT id, title, fetch_status FROM inbox_items WHERE raw_path = ?1",
+            [path],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(db)?;
+    let Some((id, current_title, fetch_status)) = existing else {
+        return Ok(());
+    };
+    let old_paras = item_paragraphs(tx, &id)?;
+    let mut flags_by_text: HashMap<String, std::collections::VecDeque<(i64, bool, bool)>> =
+        HashMap::new();
+    for para in old_paras {
+        let key = para.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        flags_by_text.entry(key).or_default().push_back((
+            para.position,
+            para.highlighted,
+            para.compiled,
+        ));
+    }
+    let parts = paragraphs(body);
+    let words = parts
+        .iter()
+        .map(|p| word_count(&p.text) as i64)
+        .sum::<i64>();
+    let parsed_doc = Markdown::parse(body);
+    let next_title = parsed_doc
+        .value("title")
+        .map(one_line)
+        .filter(|t| !t.is_empty())
+        .or_else(|| text_title(body))
+        .unwrap_or(current_title);
+    let next_url = ["source_url", "source-url", "sourceurl", "url", "source"]
+        .into_iter()
+        .filter_map(|key| parsed_doc.value(key))
+        .find_map(parse_http_url)
+        .map(|u| u.to_string());
+    tx.execute(
+        "UPDATE inbox_items
+         SET title = ?2, raw_hash = ?3, word_count = ?4, url = COALESCE(?5, url)
+         WHERE id = ?1",
+        params![
+            id,
+            next_title,
+            revision_hash(body.as_bytes()),
+            words,
+            next_url
+        ],
+    )
+    .map_err(db)?;
+    if fetch_status == "stub" {
+        tx.execute(
+            "INSERT OR REPLACE INTO workspace_settings(key, value) VALUES (?1, '1')",
+            [format!("inbox_stub_edited:{id}")],
+        )
+        .map_err(db)?;
+        return Ok(());
+    }
+    tx.execute("DELETE FROM inbox_paragraphs WHERE item_id = ?1", [&id])
+        .map_err(db)?;
+    let mut insert = tx
+        .prepare(
+            "INSERT INTO inbox_paragraphs(item_id, position, heading, text, highlighted, compiled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .map_err(db)?;
+    let mut pos_map: HashMap<i64, i64> = HashMap::new();
+    for (position, paragraph) in parts.iter().enumerate() {
+        let key = paragraph
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let new_pos = position as i64;
+        let (highlighted, compiled) = flags_by_text
+            .get_mut(&key)
+            .and_then(|queue| queue.pop_front())
+            .map(|(old_pos, h, c)| {
+                pos_map.insert(old_pos, new_pos);
+                (h, c)
+            })
+            .unwrap_or((false, false));
+        insert
+            .execute(params![
+                id,
+                new_pos,
+                paragraph.heading,
+                paragraph.text,
+                highlighted,
+                compiled,
+            ])
+            .map_err(db)?;
+    }
+    drop(insert);
+    // Keep active changesets' paragraph references aligned after paragraph insertions/deletions.
+    let active_changesets: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, paragraphs_json FROM wikra_changesets
+                 WHERE inbox_id = ?1 AND status <> 'reverted'",
+            )
+            .map_err(db)?;
+        stmt.query_map([&id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(db)?
+            .collect::<Result<_, _>>()
+            .map_err(db)?
+    };
+    for (cs_id, raw_positions) in active_changesets {
+        let Ok(old_positions) = serde_json::from_str::<Vec<i64>>(&raw_positions) else {
+            continue;
+        };
+        if old_positions.is_empty() {
+            continue;
+        }
+        let remapped: Vec<i64> = old_positions
+            .into_iter()
+            .filter_map(|old_pos| pos_map.get(&old_pos).copied())
+            .collect();
+        let next_json = serde_json::to_string(&remapped).unwrap_or_else(|_| "[]".to_owned());
+        if next_json != raw_positions {
+            tx.execute(
+                "UPDATE wikra_changesets SET paragraphs_json = ?2 WHERE id = ?1",
+                params![cs_id, next_json],
+            )
+            .map_err(db)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct InboxCompilation {
     pub(super) id: String,
     raw_path: String,
@@ -499,6 +764,274 @@ impl Storage {
         insert_paragraphs(&tx, &id, &parts)?;
         edit.commit(tx, Some(&clip.body), STAGE)?;
         self.inbox_item(&id)
+    }
+
+    pub(crate) fn ingest_browser_clip(
+        &mut self,
+        input: BrowserClipInput,
+    ) -> Result<BrowserClipReceipt, StorageError> {
+        let request_id = input.request_id.trim().to_ascii_lowercase();
+        if !is_valid_request_id(&request_id) {
+            return Err(invalid(STAGE, "剪藏请求编号无效（需为 32 位十六进制）"));
+        }
+        let parsed_url = parse_http_url(&input.url)
+            .ok_or_else(|| invalid(STAGE, "仅支持剪藏 HTTP 或 HTTPS 网页"))?;
+        let url_str = parsed_url.to_string();
+        let domain = parsed_url
+            .host_str()
+            .expect("validated HTTP host")
+            .to_owned();
+
+        let loaded = self.read_vault_config();
+        if loaded.status.needs_repair() {
+            return Err(invalid(
+                STAGE,
+                "当前知识库目录配置异常，请先在 Wikra 中修复文件夹设置后再剪藏",
+            ));
+        }
+
+        let title = one_line(&input.title);
+        let title = if title.is_empty() {
+            text_title(&input.markdown).unwrap_or_else(|| domain.clone())
+        } else {
+            title
+        };
+        let is_url_only = input.scope == "url_only" || input.markdown.trim().is_empty();
+        let stub_placeholder = format!("原网页：<{url_str}>\n\n正文未获取，可在收件箱粘贴补全。");
+
+        // Perform idempotency lookup, untouched-stub auto-completion, or new snapshot insertion
+        // inside a single IMMEDIATE transaction to prevent concurrent TOCTOU races.
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+
+        // 1a. Strict idempotency by requestId == inbox_items.id primary key.
+        let exists_by_id: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM inbox_items WHERE id = ?1)",
+                [&request_id],
+                |row| row.get(0),
+            )
+            .map_err(db)?;
+        if exists_by_id {
+            drop(tx);
+            let item = self.inbox_item(&request_id)?;
+            return Ok(BrowserClipReceipt {
+                item,
+                duplicated: true,
+                stub_completed: false,
+                previous_clip_date: None,
+            });
+        }
+
+        // 1b. Persistent idempotency for prior in-place stub completion across restarts.
+        let alias_key = format!("clip_req_target:{request_id}");
+        let completed_alias: Option<String> = tx
+            .query_row(
+                "SELECT value FROM workspace_settings WHERE key = ?1",
+                [&alias_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        if let Some(target_id) = completed_alias {
+            let target_exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM inbox_items WHERE id = ?1)",
+                    [&target_id],
+                    |row| row.get(0),
+                )
+                .map_err(db)?;
+            if target_exists {
+                drop(tx);
+                let item = self.inbox_item(&target_id)?;
+                return Ok(BrowserClipReceipt {
+                    item,
+                    duplicated: true,
+                    stub_completed: true,
+                    previous_clip_date: None,
+                });
+            }
+        }
+
+        let today: String = tx
+            .query_row("SELECT date('now', 'localtime')", [], |row| row.get(0))
+            .map_err(db)?;
+
+        let rendered_body = render_browser_clip_markdown(
+            &title,
+            &url_str,
+            input.author.as_deref(),
+            input.published.as_deref(),
+            &today,
+            &input.tags,
+            input.note.as_deref(),
+            if is_url_only {
+                &stub_placeholder
+            } else {
+                &input.markdown
+            },
+        );
+
+        // 2. If an untouched Zone::Raw stub exists for the same URL and we now have full content,
+        // complete it in-place while preserving any stub note if the incoming request has none.
+        if !is_url_only {
+            let existing_stub: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT id, raw_path, raw_hash FROM inbox_items
+                     WHERE url = ?1 AND fetch_status = 'stub'
+                     ORDER BY rowid DESC LIMIT 1",
+                    [&url_str],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(db)?;
+            if let Some((stub_id, stub_path, stub_hash)) = existing_stub {
+                let edited_flag: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM workspace_settings WHERE key = ?1)",
+                        [format!("inbox_stub_edited:{stub_id}")],
+                        |row| row.get(0),
+                    )
+                    .map_err(db)?;
+                let still_in_raw = loaded.config.classify(&stub_path) == Zone::Raw;
+                if !edited_flag
+                    && still_in_raw
+                    && let Ok(edit) = MarkdownEdit::load_in(
+                        &self.workspace.files,
+                        &stub_path,
+                        false,
+                        STAGE,
+                        &loaded.config,
+                        |zone| zone == Zone::Raw,
+                    )
+                    && edit.key == stub_path
+                    && let Some(before_text) = edit.before.as_deref()
+                    && revision_hash(before_text.as_bytes()) == stub_hash
+                {
+                    let preserved_note = input
+                        .note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| extract_clip_note(before_text));
+                    let completed_body = render_browser_clip_markdown(
+                        &title,
+                        &url_str,
+                        input.author.as_deref(),
+                        input.published.as_deref(),
+                        &today,
+                        &input.tags,
+                        preserved_note.as_deref(),
+                        &input.markdown,
+                    );
+                    let parts = paragraphs(&completed_body);
+                    let words = parts
+                        .iter()
+                        .map(|p| word_count(&p.text) as i64)
+                        .sum::<i64>();
+                    tx.execute(
+                        "UPDATE inbox_items
+                         SET title = ?2, fetch_status = 'full', raw_hash = ?3, word_count = ?4,
+                             state = CASE WHEN state = 'unread' THEN 'reading' ELSE state END
+                         WHERE id = ?1",
+                        params![
+                            stub_id,
+                            title,
+                            revision_hash(completed_body.as_bytes()),
+                            words
+                        ],
+                    )
+                    .map_err(db)?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO workspace_settings(key, value) VALUES (?1, ?2)",
+                        params![alias_key, stub_id],
+                    )
+                    .map_err(db)?;
+                    insert_paragraphs(&tx, &stub_id, &parts)?;
+                    edit.commit(tx, Some(&completed_body), STAGE)?;
+                    let item = self.inbox_item(&stub_id)?;
+                    return Ok(BrowserClipReceipt {
+                        item,
+                        duplicated: false,
+                        stub_completed: true,
+                        previous_clip_date: None,
+                    });
+                }
+            }
+        }
+
+        // 3. Record whether an earlier clip of the same URL already exists (never overwrite raw/).
+        let previous_clip_date: Option<String> = tx
+            .query_row(
+                "SELECT substr(saved_at, 1, 10) FROM inbox_items
+                 WHERE url = ?1 ORDER BY rowid DESC LIMIT 1",
+                [&url_str],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+
+        let (_, time) = database_identity(&tx, STAGE)?;
+        let clips_dir = &loaded.config.clips_dir;
+        let month: String = tx
+            .query_row("SELECT strftime('%Y/%m','now','localtime')", [], |row| {
+                row.get(0)
+            })
+            .map_err(db)?;
+        let relative_path = format!(
+            "{clips_dir}/{month}/{}-{}.md",
+            slug(&title),
+            &request_id[..12]
+        );
+        let edit = MarkdownEdit::load_in(
+            &self.workspace.files,
+            &relative_path,
+            true,
+            STAGE,
+            &loaded.config,
+            |zone| zone == Zone::Raw,
+        )?;
+        if edit.before.is_some() {
+            return Err(conflict(STAGE, "剪藏目标文件已存在，请重试以生成新快照"));
+        }
+        let full = !is_url_only;
+        let parts = if full {
+            paragraphs(&rendered_body)
+        } else {
+            Vec::new()
+        };
+        let words = parts
+            .iter()
+            .map(|p| word_count(&p.text) as i64)
+            .sum::<i64>();
+        tx.execute(
+            "INSERT INTO inbox_items(id, title, domain, source_type, url, raw_path, raw_hash, saved_at, fetch_status, state, word_count)
+             VALUES (?1, ?2, ?3, 'web', ?4, ?5, ?6, ?7, ?8, 'unread', ?9)",
+            params![
+                request_id,
+                title,
+                domain,
+                url_str,
+                edit.key,
+                revision_hash(rendered_body.as_bytes()),
+                time,
+                if full { "full" } else { "stub" },
+                words,
+            ],
+        )
+        .map_err(db)?;
+        insert_paragraphs(&tx, &request_id, &parts)?;
+        edit.commit(tx, Some(&rendered_body), STAGE)?;
+        let item = self.inbox_item(&request_id)?;
+        Ok(BrowserClipReceipt {
+            item,
+            duplicated: false,
+            stub_completed: false,
+            previous_clip_date,
+        })
     }
 
     pub(crate) fn complete_inbox_stub(

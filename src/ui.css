@@ -1575,6 +1575,15 @@ body[data-width="full"] .doc-paper {
 .source-alerts .external-reload-bar {
   margin: 0;
 }
+.source-warn-banner {
+  padding: 7px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--warning);
+  background: var(--warning-soft);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.5;
+}
 
 .md-toolbar {
   display: flex;
@@ -2037,6 +2046,10 @@ body[data-width="full"] .doc-paper {
   border-radius: 7px;
   border: 1px solid var(--accent-border);
   background: var(--accent-soft);
+}
+.buffer-banner.is-error {
+  border-color: var(--error);
+  background: var(--error-soft);
 }
 
 /* ==========================================================================
@@ -2844,6 +2857,24 @@ body[data-width="full"] .doc-paper {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+.cs-noop-box {
+  padding: 9px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface-raised);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+}
+.cs-noop-reason {
+  color: var(--text-secondary);
+  line-height: 1.5;
+  word-break: break-word;
+}
+.cs-noop-reason strong {
+  color: var(--text);
 }
 .cs-revert-blocked {
   padding: 8px 10px;
@@ -3941,4 +3972,28 @@ body[data-width="full"] .doc-paper {
   display: flex;
   flex-direction: column;
   gap: 7px;
+}
+
+.clipper-code-box {
+  padding: 14px 16px;
+  border-radius: 8px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-align: center;
+  user-select: text;
+}
+
+.clipper-steps {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.55;
 }

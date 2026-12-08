@@ -4463,6 +4463,8 @@ dependencies = [
 name = "wikra"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.3",
+ "httparse",
  "reqwest",
  "rusqlite",
  "serde",
@@ -4471,6 +4473,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "winreg",
 ]
 
 [[package]]

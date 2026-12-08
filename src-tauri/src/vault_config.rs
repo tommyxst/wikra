@@ -221,6 +221,12 @@ impl VaultConfig {
                     _ => return None,
                 })
             })
+            .or_else(|| {
+                self.wiki_roots
+                    .iter()
+                    .map(String::as_str)
+                    .find(|dir| self.classify(dir) == Zone::Wiki)
+            })
     }
 
     pub(crate) fn is_decision_path(&self, path: &str) -> bool {

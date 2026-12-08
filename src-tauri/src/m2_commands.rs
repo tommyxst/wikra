@@ -76,7 +76,7 @@ pub(crate) fn wake_memory_backfill(app: &AppHandle) {
     }
 }
 
-fn memory_config(storage: &Storage) -> CommandResult<Option<MemoryConfig>> {
+pub(crate) fn memory_config(storage: &Storage) -> CommandResult<Option<MemoryConfig>> {
     storage
         .service_config("memory")
         .map_err(|msg| m2_err("memory_config", msg))
@@ -434,7 +434,7 @@ pub(crate) async fn update_note(
         wake_organize_worker(&app);
     }
     if let Some((workspace, seconds)) = buffer {
-        crate::wikra_commands::wake_buffer(&app, workspace, seconds);
+        crate::wikra_commands::wake_buffer(&app, workspace, seconds, false);
     }
     Ok(detail)
 }
@@ -475,7 +475,8 @@ pub(crate) async fn trigger_note_organize(
     id_or_path: String,
 ) -> CommandResult<NoteDetailDto> {
     let detail = get_note_detail(window.clone(), session.clone(), id_or_path).await?;
-    crate::wikra_commands::reorganize_raw_document(window, session, detail.locator.clone()).await?;
+    crate::wikra_commands::reorganize_raw_document(window, session, detail.locator.clone(), None)
+        .await?;
     Ok(detail)
 }
 

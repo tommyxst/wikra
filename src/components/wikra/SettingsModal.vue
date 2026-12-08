@@ -5,6 +5,7 @@ import { parseAppError, type UiError } from '../../api/errors'
 import ErrorNotice from '../ErrorNotice.vue'
 import type {
   AgentIntegration,
+  ClipperStatus,
   CredentialReference,
   CredentialSlot,
   CredentialState,
@@ -119,6 +120,18 @@ const selectedRawAllow = ref<string[]>([])
 const savingRawAllow = ref(false)
 const rawAllowFeedback = ref('')
 const rawAllowError = ref<UiError | null>(null)
+
+// Section 7: Web Clipper (Chrome / Edge Extension)
+const clipperStatus = ref<ClipperStatus | null>(null)
+const loadingClipper = ref(false)
+const clipperEnabledDraft = ref(true)
+const clipperPortDraft = ref(39812)
+const clipperBusy = ref(false)
+const clipperProtocolBusy = ref(false)
+const clipperTokenBusy = ref(false)
+const confirmResetToken = ref(false)
+const clipperFeedback = ref('')
+const clipperError = ref<UiError | null>(null)
 
 const snippetTitle = computed(() => {
   if (snippetTab.value === 'claudeCli') return '终端注册命令（Claude Code）'
@@ -321,6 +334,133 @@ async function handleSaveRawAllow() {
   }
 }
 
+async function loadClipperStatus() {
+  if (!props.desktop) return
+  loadingClipper.value = true
+  clipperError.value = null
+  try {
+    const status = await api.getClipperStatus()
+    clipperStatus.value = status
+    clipperEnabledDraft.value = status.enabled
+    clipperPortDraft.value = status.port
+  } catch (err) {
+    clipperError.value = parseAppError(err)
+  } finally {
+    loadingClipper.value = false
+  }
+}
+
+async function handleSaveClipperSettings() {
+  if (clipperBusy.value) return
+  const parsedPort = Math.round(Number(clipperPortDraft.value) || 0)
+  if (parsedPort < 1024 || parsedPort > 65535) {
+    clipperError.value = { safeMessage: '本地端口需在 1024 到 65535 之间。' }
+    return
+  }
+  clipperBusy.value = true
+  clipperError.value = null
+  clipperFeedback.value = ''
+  try {
+    const status = await api.updateClipperSettings(clipperEnabledDraft.value, parsedPort)
+    clipperStatus.value = status
+    clipperEnabledDraft.value = status.enabled
+    clipperPortDraft.value = status.port
+    emit('settingsSaved', {
+      ...props.settings,
+      clipperEnabled: status.enabled,
+      clipperPort: status.port,
+    })
+    clipperFeedback.value = status.enabled
+      ? (status.boundPort
+        ? `已应用：本地剪藏服务监听 127.0.0.1:${status.boundPort}。`
+        : '已保存设置，请查看下方端口监听提示。')
+      : '已停用浏览器剪藏本地接收服务。'
+  } catch (err) {
+    clipperError.value = parseAppError(err)
+  } finally {
+    clipperBusy.value = false
+  }
+}
+
+async function handleRegisterProtocol() {
+  if (clipperProtocolBusy.value) return
+  clipperProtocolBusy.value = true
+  clipperError.value = null
+  clipperFeedback.value = ''
+  try {
+    const status = await api.registerWikraProtocol()
+    clipperStatus.value = status
+    clipperFeedback.value = '已为当前 Windows 账户绑定 wikra:// 唤醒协议（免管理员权限）。'
+  } catch (err) {
+    clipperError.value = parseAppError(err)
+  } finally {
+    clipperProtocolBusy.value = false
+  }
+}
+
+async function handleUnregisterProtocol() {
+  if (clipperProtocolBusy.value) return
+  clipperProtocolBusy.value = true
+  clipperError.value = null
+  clipperFeedback.value = ''
+  try {
+    const status = await api.unregisterWikraProtocol()
+    clipperStatus.value = status
+    clipperFeedback.value = '已取消当前用户的 wikra:// 协议绑定。'
+  } catch (err) {
+    clipperError.value = parseAppError(err)
+  } finally {
+    clipperProtocolBusy.value = false
+  }
+}
+
+async function handleCopyClipperToken() {
+  if (clipperTokenBusy.value) return
+  clipperTokenBusy.value = true
+  clipperError.value = null
+  clipperFeedback.value = ''
+  try {
+    const token = await api.copyClipperToken()
+    await navigator.clipboard.writeText(token)
+    await loadClipperStatus()
+    clipperFeedback.value = '已将备用配对密钥复制到剪贴板，可粘贴到扩展的「手动配对」输入框中。'
+  } catch (err) {
+    clipperError.value = parseAppError(err)
+  } finally {
+    clipperTokenBusy.value = false
+  }
+}
+
+async function handleResetClipperToken() {
+  if (clipperTokenBusy.value) return
+  if (!confirmResetToken.value) {
+    confirmResetToken.value = true
+    return
+  }
+  clipperTokenBusy.value = true
+  confirmResetToken.value = false
+  clipperError.value = null
+  clipperFeedback.value = ''
+  try {
+    const status = await api.resetClipperToken()
+    clipperStatus.value = status
+    clipperFeedback.value = '已重置配对密钥；原有浏览器扩展需重新点击「一键连接 Wikra」完成配对。'
+  } catch (err) {
+    clipperError.value = parseAppError(err)
+  } finally {
+    clipperTokenBusy.value = false
+  }
+}
+
+async function handleOpenExtensionFolder() {
+  clipperError.value = null
+  try {
+    await api.openExtensionFolder()
+  } catch (err) {
+    clipperError.value = parseAppError(err)
+  }
+}
+
 const modelIsLocal = computed(() => !modelEndpoint.value.trim() || isLoopbackUrl(modelEndpoint.value))
 const ovIsLocal = computed(() => !ovEndpoint.value.trim() || isLoopbackUrl(ovEndpoint.value))
 
@@ -347,6 +487,9 @@ function syncFromProps() {
   rawAllowFeedback.value = ''
   rawAllowError.value = null
   copiedKey.value = ''
+  clipperFeedback.value = ''
+  clipperError.value = null
+  confirmResetToken.value = false
 }
 
 async function loadIntegrations() {
@@ -398,6 +541,9 @@ watch(
       if (props.session) {
         void loadIntegrations()
         void loadAgentIntegration()
+      }
+      if (props.desktop) {
+        void loadClipperStatus()
       }
     }
   },
@@ -1193,6 +1339,200 @@ onUnmounted(() => {
                 <ErrorNotice v-if="rawAllowError" :error="rawAllowError" />
               </template>
             </div>
+          </template>
+        </section>
+
+        <!-- Section 7: Web Clipper (Chrome / Edge Extension) -->
+        <section class="setting-card">
+          <div class="row-between">
+            <h3>7. 浏览器网页剪藏（Chrome / Edge 扩展）</h3>
+            <span
+              v-if="clipperStatus"
+              class="pill"
+              :class="clipperStatus.listening ? 'success' : clipperStatus.enabled ? 'warning' : ''"
+            >
+              {{ clipperStatus.listening && clipperStatus.boundPort
+                ? `监听中 · 127.0.0.1:${clipperStatus.boundPort}`
+                : clipperStatus.enabled
+                  ? '暂未监听'
+                  : '已停用' }}
+            </span>
+          </div>
+          <p class="hint">
+            在 Chrome 或 Edge 中一键将网页正文或选中片段剪入当前知识库原文区，并自动打开 Wikra 收件箱开始划段与整理。仅监听本机地址（127.0.0.1），绝不对外网暴露。
+          </p>
+
+          <p v-if="!desktop" class="notice">
+            浏览器剪藏本地接收与协议唤醒仅在桌面端应用中可用。
+          </p>
+
+          <template v-else>
+            <p v-if="loadingClipper && !clipperStatus" class="hint">正在读取浏览器剪藏状态…</p>
+
+            <template v-if="clipperStatus">
+              <!-- 7.1 Loopback Service & Target Folder -->
+              <div class="form-grid">
+                <label class="toggle-line">
+                  <input v-model="clipperEnabledDraft" type="checkbox" :disabled="clipperBusy">
+                  <span>启用本机剪藏接收服务（仅限本机 127.0.0.1）</span>
+                </label>
+
+                <div class="row-between" style="flex-wrap:wrap;gap:10px;">
+                  <div class="row-flex" style="gap:8px;">
+                    <label for="clipper-port-input" class="hint" style="color:var(--text-secondary);">本地端口</label>
+                    <input
+                      id="clipper-port-input"
+                      v-model.number="clipperPortDraft"
+                      class="input mono"
+                      type="number"
+                      min="1024"
+                      max="65535"
+                      :disabled="clipperBusy"
+                      style="width:110px;"
+                    >
+                    <button
+                      type="button"
+                      class="btn sm primary"
+                      :disabled="clipperBusy"
+                      @click="handleSaveClipperSettings"
+                    >{{ clipperBusy ? '应用中…' : '应用设置' }}</button>
+                  </div>
+
+                  <div class="row-flex" style="gap:6px;">
+                    <span class="hint">默认剪藏位置：</span>
+                    <span class="path-chip raw">{{ effectiveClipsDirOverview || 'raw/clips' }}/</span>
+                    <button
+                      v-if="session"
+                      type="button"
+                      class="btn quiet xs"
+                      @click="emit('openVaultMapping')"
+                    >调整文件夹用途 →</button>
+                  </div>
+                </div>
+              </div>
+
+              <p v-if="clipperStatus.lastError" class="notice error">
+                {{ clipperStatus.lastError }}
+              </p>
+
+              <!-- 7.2 wikra:// Cold-Start Protocol Wakeup -->
+              <div class="mcp-status-box">
+                <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+                  <div class="row-flex">
+                    <strong style="font-size:12.5px;">自动唤醒 Wikra（wikra:// 协议）</strong>
+                    <span
+                      class="pill"
+                      :class="clipperStatus.protocolRegistered && clipperStatus.protocolMatchesCurrentExe
+                        ? 'success'
+                        : clipperStatus.protocolRegistered
+                          ? 'warning'
+                          : ''"
+                    >
+                      {{ clipperStatus.protocolRegistered && clipperStatus.protocolMatchesCurrentExe
+                        ? '已绑定 · 当前用户（免管理员权限）'
+                        : clipperStatus.protocolRegistered
+                          ? '程序路径已变更，请重新绑定'
+                          : '未绑定' }}
+                    </span>
+                  </div>
+                  <div class="row-flex">
+                    <button
+                      type="button"
+                      class="btn sm"
+                      :disabled="clipperProtocolBusy"
+                      @click="handleRegisterProtocol"
+                    >{{ clipperProtocolBusy ? '处理中…' : clipperStatus.protocolRegistered ? '更新协议绑定' : '一键绑定协议' }}</button>
+                    <button
+                      v-if="clipperStatus.protocolRegistered"
+                      type="button"
+                      class="btn quiet sm"
+                      :disabled="clipperProtocolBusy"
+                      @click="handleUnregisterProtocol"
+                    >取消绑定</button>
+                  </div>
+                </div>
+                <span class="hint">
+                  点击扩展「剪藏并打开 Wikra」时，即使软件尚未运行也可自动启动并打开刚剪藏的文章；协议仅负责唤醒窗口，绝不直接写入文件。
+                </span>
+                <div v-if="clipperStatus.protocolTargetPath" class="hint" style="word-break:break-all;">
+                  当前绑定程序：<span class="mono">{{ clipperStatus.protocolTargetPath }}</span>
+                </div>
+              </div>
+
+              <!-- 7.3 Pairing & Windows Credential Manager Token -->
+              <div class="mcp-status-box">
+                <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+                  <div class="row-flex">
+                    <strong style="font-size:12.5px;">扩展安全配对密钥</strong>
+                    <span class="pill" :class="clipperStatus.tokenLinked ? 'info' : ''">
+                      {{ clipperStatus.tokenLinked ? '已安全保存于 Windows 凭据管理器' : '首次配对时自动生成' }}
+                    </span>
+                  </div>
+                  <div class="row-flex">
+                    <button
+                      type="button"
+                      class="btn sm"
+                      :disabled="clipperTokenBusy"
+                      @click="handleCopyClipperToken"
+                    >复制配对密钥（备用）</button>
+                    <button
+                      type="button"
+                      class="btn sm"
+                      :class="confirmResetToken ? 'danger' : 'quiet'"
+                      :disabled="clipperTokenBusy"
+                      @click="handleResetClipperToken"
+                    >{{ confirmResetToken ? '确认重置（旧扩展将失效）' : '重置密钥' }}</button>
+                    <button
+                      v-if="confirmResetToken"
+                      type="button"
+                      class="btn quiet xs"
+                      @click="confirmResetToken = false"
+                    >取消</button>
+                  </div>
+                </div>
+                <span class="hint">
+                  在浏览器扩展弹窗中点击「一键连接 Wikra」，核对 6 位验证码即可完成免复制配对。桌面端密钥保存在 Windows 凭据管理器，配对后浏览器端会将其存放在扩展本地存储（<code class="mono">chrome.storage.local</code>，不同步至云端），绝不写入知识库文件。
+                </span>
+              </div>
+
+              <!-- 7.4 Unpacked Chrome / Edge Extension Install Guide -->
+              <div class="skill-install-box">
+                <strong style="font-size:12.5px;color:var(--text);">在 Chrome / Edge 中加载剪藏扩展（3 步）</strong>
+                <ol class="clipper-steps">
+                  <li>在浏览器地址栏打开 <code class="mono">chrome://extensions</code>（或 Edge 打开 <code class="mono">edge://extensions</code>）。</li>
+                  <li>开启页面右上角的「开发者模式」。</li>
+                  <li>点击「加载已解压的扩展程序」，选择下方扩展目录即可完成安装。</li>
+                </ol>
+                <div class="skill-path-row">
+                  <div class="row-flex" style="min-width:0;flex:1 1 220px;">
+                    <span class="pill" :class="clipperStatus.extensionDirExists ? 'success' : 'warning'">
+                      {{ clipperStatus.extensionDirExists ? '扩展包就绪' : '未找到已解压扩展目录' }}
+                    </span>
+                    <code class="mono" style="word-break:break-all;">{{ clipperStatus.extensionDirPath }}</code>
+                  </div>
+                  <div class="row-flex">
+                    <button
+                      type="button"
+                      class="btn sm"
+                      :disabled="!clipperStatus.extensionDirExists"
+                      @click="handleOpenExtensionFolder"
+                    >打开扩展目录</button>
+                    <button
+                      type="button"
+                      class="btn quiet xs"
+                      @click="copyText('clipper-ext-dir', clipperStatus.extensionDirPath)"
+                    >{{ copiedKey === 'clipper-ext-dir' ? '已复制' : '复制路径' }}</button>
+                  </div>
+                </div>
+                <span v-if="!clipperStatus.extensionDirExists" class="hint">
+                  如使用独立桌面包运行，可将配套 <code class="mono">wikra-web-clipper-mv3.zip</code> 解压后加载，或在源码 <code class="mono">browser-extension/</code> 目录运行 <code class="mono">npm run build</code> 生成。
+                </span>
+              </div>
+
+              <p v-if="clipperFeedback" class="notice success" role="status">{{ clipperFeedback }}</p>
+            </template>
+
+            <ErrorNotice v-if="clipperError" :error="clipperError" />
           </template>
         </section>
       </div>

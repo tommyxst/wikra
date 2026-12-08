@@ -39,7 +39,7 @@ WITH RECURSIVE
                )),
                COALESCE(SUM(c.dropped_claims), 0)
         FROM wikra_changesets AS c CROSS JOIN bounds
-        WHERE c.status <> 'reverted'
+        WHERE c.status NOT IN ('reverted', 'noop')
           AND date(c.created_at, 'localtime') BETWEEN start_day AND today
         GROUP BY date(c.created_at, 'localtime')
     )

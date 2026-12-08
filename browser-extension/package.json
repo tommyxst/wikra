@@ -1,0 +1,19 @@
+{
+  "name": "wikra-web-clipper",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Wikra 网页剪藏浏览器扩展（Chrome / Edge Manifest V3）",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs"
+  },
+  "dependencies": {
+    "defuddle": "^0.14.0"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.1.12",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.0"
+  }
+}

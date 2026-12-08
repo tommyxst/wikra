@@ -40,6 +40,21 @@ fn default_buffer_seconds() -> u32 {
     60
 }
 
+pub(crate) const DEFAULT_CLIPPER_PORT: u16 = 39812;
+
+fn default_clipper_port() -> u16 {
+    DEFAULT_CLIPPER_PORT
+}
+
+fn deserialize_clipper_port<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u16, D::Error> {
+    let raw = i64::deserialize(input)?;
+    if (1024..=65535).contains(&raw) {
+        Ok(raw as u16)
+    } else {
+        Ok(DEFAULT_CLIPPER_PORT)
+    }
+}
+
 fn deserialize_buffer_seconds<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u32, D::Error> {
     i64::deserialize(input).map(|value| value.clamp(0, 300) as u32)
 }
@@ -66,6 +81,13 @@ pub(crate) struct AppSettings {
         deserialize_with = "deserialize_buffer_seconds"
     )]
     pub(crate) buffer_seconds: u32,
+    #[serde(default = "default_true")]
+    pub(crate) clipper_enabled: bool,
+    #[serde(
+        default = "default_clipper_port",
+        deserialize_with = "deserialize_clipper_port"
+    )]
+    pub(crate) clipper_port: u16,
 }
 
 impl Default for AppSettings {
@@ -82,6 +104,8 @@ impl Default for AppSettings {
             allow_note_fulltext_to_model: default_true(),
             quiet_organize: default_true(),
             buffer_seconds: default_buffer_seconds(),
+            clipper_enabled: default_true(),
+            clipper_port: default_clipper_port(),
         }
     }
 }
@@ -188,6 +212,9 @@ fn access(path: &Path, change: Option<impl FnOnce(&mut AppSettings)>) -> io::Res
         change(&mut settings);
     }
     settings.buffer_seconds = settings.buffer_seconds.min(300);
+    if settings.clipper_port < 1024 {
+        settings.clipper_port = DEFAULT_CLIPPER_PORT;
+    }
     if write {
         fs::create_dir_all(dir)?;
         atomic_write(path, &serde_json::to_vec_pretty(&settings)?)?;
@@ -216,9 +243,19 @@ fn main_settings_path(window: &WebviewWindow) -> Result<PathBuf, AppError> {
     Ok(settings_path(window.app_handle())?)
 }
 
+fn readable_settings_path(window: &WebviewWindow) -> Result<PathBuf, AppError> {
+    if !matches!(window.label(), "main" | "capture") {
+        return Err(AppError::invalid(
+            "settings",
+            "请在主窗口或随手记窗口读取应用设置",
+        ));
+    }
+    Ok(settings_path(window.app_handle())?)
+}
+
 #[tauri::command]
 pub(crate) async fn get_app_settings(window: WebviewWindow) -> Result<AppSettings, AppError> {
-    Ok(read(&main_settings_path(&window)?)?)
+    Ok(read(&readable_settings_path(&window)?)?)
 }
 
 #[tauri::command]

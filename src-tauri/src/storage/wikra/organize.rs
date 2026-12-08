@@ -53,13 +53,14 @@ impl ModelAccess {
     ) -> Result<T, AppError> {
         let output =
             crate::model::generate(&self.url, &self.alias, self.token.as_deref(), prompt, input)
-                .map_err(|_| {
-                    AppError::from_message(
-                        "MODEL_FAILED",
-                        STAGE,
-                        true,
-                        "模型未完成整理，请检查连接或模型设置后重试",
-                    )
+                .map_err(|detail| {
+                    let detail = detail.trim();
+                    let message = if detail.is_empty() {
+                        "模型未完成整理，请检查连接或模型设置后重试".to_owned()
+                    } else {
+                        format!("模型未完成整理：{detail}")
+                    };
+                    AppError::from_message("MODEL_FAILED", STAGE, true, message)
                 })?;
         serde_json::from_value(output)
             .map_err(|_| AppError::invalid(STAGE, "模型返回格式不符合要求，请重试"))
@@ -192,12 +193,21 @@ impl Storage {
                 });
             }
         }
+        let buffer_queue = self.buffer_queue()?;
+        let buffer_seconds_left = self.buffer_seconds_left()?;
+        let paused_error = if !buffer_queue.is_empty() && self.next_buffer_delay()?.is_none() {
+            Some("上次后台整理因异常已暂停，可点击「重试整理」继续".to_owned())
+        } else {
+            None
+        };
         Ok(OrganizeOverviewDto {
             conflicts: self.list_conflicts()?,
             changesets,
             suggestions,
-            buffer_queue: self.buffer_queue()?,
-            buffer_seconds_left: self.buffer_seconds_left()?,
+            buffer_queue,
+            buffer_seconds_left,
+            buffer_organizing: false,
+            buffer_error: paused_error,
         })
     }
 

@@ -499,6 +499,9 @@ export interface CompileSummary {
   pending: number
   dropped: number
   remainingParagraphs: number
+  noop: boolean
+  summary: string
+  sourcePaths: string[]
 }
 
 export interface InboxItemDetail extends InboxItemSummary {
@@ -535,11 +538,12 @@ export interface ChangesetItem {
   time: string
   trigger: string
   modelAlias: string
-  status: 'applied' | 'partial' | 'reverted' | 'partially_reverted' | string
+  status: 'applied' | 'partial' | 'reverted' | 'partially_reverted' | 'noop' | string
   summary: string
   note: string
   parentId: string | null
   droppedClaims: number
+  sourcePath?: string | null
   pagePaths: string[]
   pages: ChangesetPage[]
   ops: ChangesetOp[]
@@ -725,6 +729,8 @@ export interface OrganizeOverview {
   suggestions: OrganizeSuggestion[]
   bufferQueue: BufferQueueItem[]
   bufferSecondsLeft: number
+  bufferOrganizing: boolean
+  bufferError: string | null
 }
 
 export interface CaptureCommitResult {
@@ -961,4 +967,41 @@ export interface WikraOverview {
   heatmap: OverviewHeatmapDay[]
   totalCompiles18w: number
   mcp: OverviewMcpStatus
+}
+
+// ============================================================================
+// Web Clipper Contracts (Loopback HTTP + wikra:// Wakeup)
+// ============================================================================
+
+export interface ClipperStatus {
+  enabled: boolean
+  listening: boolean
+  port: number
+  boundPort: number | null
+  protocolRegistered: boolean
+  protocolMatchesCurrentExe: boolean
+  protocolTargetPath: string | null
+  tokenLinked: boolean
+  extensionDirPath: string
+  extensionDirExists: boolean
+  lastError: string | null
+}
+
+export interface PendingClipperPair {
+  pairId: string
+  code: string
+  clientName: string
+  expiresInSec: number
+}
+
+export interface PendingClipOpen {
+  vaultRoot: string
+  inboxId: string
+  title: string
+  rawPath: string
+  duplicated: boolean
+  stubCompleted: boolean
+  previousClipDate: string | null
+  silent: boolean
+  focusDeferredReason: string | null
 }

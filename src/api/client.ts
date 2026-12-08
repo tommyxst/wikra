@@ -7,6 +7,7 @@ import type {
   ChangesetItem,
   ChatTurn,
   CitationContext,
+  ClipperStatus,
   CompileSummary,
   ConflictItem,
   ConflictStatus,
@@ -41,6 +42,8 @@ import type {
   NoteSummary,
   OpenedWorkspace,
   OrganizeOverview,
+  PendingClipOpen,
+  PendingClipperPair,
   RecentCapture,
   RecordSource,
   RevertChangesetResult,
@@ -72,6 +75,8 @@ export interface AppSettings {
   allowNoteFulltextToModel: boolean
   quietOrganize: boolean
   bufferSeconds: number
+  clipperEnabled: boolean
+  clipperPort: number
 }
 
 export type AppSettingsPatch = Partial<
@@ -207,6 +212,21 @@ export const api = {
   testMcpStdio: (session: string) =>
     invoke<McpTestResult>('test_mcp_stdio', { session }),
 
+  // Web Clipper (Loopback HTTP + wikra:// Wakeup)
+  getClipperStatus: () => invoke<ClipperStatus>('get_clipper_status'),
+  updateClipperSettings: (enabled: boolean, port: number) =>
+    invoke<ClipperStatus>('update_clipper_settings', { enabled, port }),
+  registerWikraProtocol: () => invoke<ClipperStatus>('register_wikra_protocol_cmd'),
+  unregisterWikraProtocol: () => invoke<ClipperStatus>('unregister_wikra_protocol_cmd'),
+  copyClipperToken: () => invoke<string>('copy_clipper_token'),
+  resetClipperToken: () => invoke<ClipperStatus>('reset_clipper_token'),
+  getPendingClipperPair: () => invoke<PendingClipperPair | null>('get_pending_clipper_pair'),
+  decideClipperPairing: (pairId: string, allow: boolean) =>
+    invoke<boolean>('decide_clipper_pairing', { pairId, allow }),
+  takePendingClipOpen: (session: string) =>
+    invoke<PendingClipOpen | null>('take_pending_clip_open', { session }),
+  openExtensionFolder: () => invoke<void>('open_extension_folder'),
+
   teachbackTurn: (session: string, pagePath: string, step: number, userAnswer?: string) =>
     invoke<TeachbackTurn>('teachback_turn', { session, pagePath, step, userAnswer }),
   saveAnswerToWiki: (
@@ -216,8 +236,10 @@ export const api = {
     targetPath?: string,
     title?: string,
   ) => invoke<DocumentDetail>('save_answer_to_wiki', { session, conversationId, messageId, targetPath, title }),
-  reorganizeRawDocument: (session: string, relativePath: string) =>
-    invoke<CompileSummary>('reorganize_raw_document', { session, relativePath }),
+  reorganizeRawDocument: (session: string, relativePath: string, force?: boolean) =>
+    invoke<CompileSummary>('reorganize_raw_document', { session, relativePath, force }),
+  promoteRawToWiki: (session: string, relativePath: string, title?: string) =>
+    invoke<DocumentDetail>('promote_raw_to_wiki', { session, relativePath, title }),
 
   // Studio Overview
   getWikraOverview: (session: string) =>

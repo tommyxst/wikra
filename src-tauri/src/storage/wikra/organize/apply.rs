@@ -8,20 +8,24 @@ use crate::storage::wikra::markdown::{insert_block, line_ending, remove_conflict
 use crate::vault_config::{normalize_path, same_path};
 
 const CHANGESET_FIELDS: &str =
-    "SELECT id, created_at, trigger, model_alias, status, summary, note, parent_id, dropped_claims
+    "SELECT id, created_at, trigger, model_alias, status, summary, note, parent_id, dropped_claims, target_path
      FROM wikra_changesets";
 
 fn map_changeset(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChangesetItemDto> {
+    let status: String = row.get(4)?;
+    let target_path: String = row.get(9)?;
+    let source_path = (status == "noop" && !target_path.trim().is_empty()).then_some(target_path);
     Ok(ChangesetItemDto {
         id: row.get(0)?,
         time: row.get(1)?,
         trigger: row.get(2)?,
         model_alias: row.get(3)?,
-        status: row.get(4)?,
+        status,
         summary: row.get(5)?,
         note: row.get(6)?,
         parent_id: row.get(7)?,
         dropped_claims: row.get::<_, u32>(8)? as usize,
+        source_path,
         page_paths: Vec::new(),
         pages: Vec::new(),
         ops: Vec::new(),
@@ -169,6 +173,8 @@ struct Header<'a> {
     parent: Option<&'a str>,
     inbox: Option<&'a str>,
     positions: &'a [i64],
+    noop: bool,
+    source_path: Option<&'a str>,
 }
 
 fn save_header(
@@ -188,21 +194,53 @@ fn save_header(
     } else {
         String::new()
     };
-    let status = if ops.iter().any(|op| op.outcome == "pending_review") {
+    let status = if header.noop {
+        "noop"
+    } else if ops.iter().any(|op| op.outcome == "pending_review") {
         "partial"
     } else {
         "applied"
+    };
+    let target_path = if header.noop {
+        header.source_path.unwrap_or("")
+    } else {
+        main.map(|op| op.path.as_str())
+            .or(header.source_path)
+            .unwrap_or("")
+    };
+    let target_title = if header.noop {
+        ""
+    } else {
+        main.map_or("", |op| &op.title)
+    };
+    let op_label = if header.noop {
+        "暂无需写入"
+    } else {
+        main.map(|op| op.label.as_str()).unwrap_or("")
     };
     conn.execute(
         "INSERT INTO wikra_changesets (
           id, created_at, trigger, model_alias, status, summary, target_path, target_title, op_label,
           before_snapshot, after_hash, inbox_id, paragraphs_json, parent_id, note, dropped_claims
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, '', ?10, ?11, ?12, ?13, ?14)",
-        params![header.id, header.time, header.trigger, header.model, status, header.summary,
-            main.map_or("", |op| &op.path), main.map_or("", |op| &op.title),
-            main.map_or("", |op| &op.label), header.inbox, json!(header.positions).to_string(),
-            header.parent, note, header.dropped_claims as i64],
-    ).map_err(db)?;
+        params![
+            header.id,
+            header.time,
+            header.trigger,
+            header.model,
+            status,
+            header.summary,
+            target_path,
+            target_title,
+            op_label,
+            header.inbox,
+            json!(header.positions).to_string(),
+            header.parent,
+            note,
+            header.dropped_claims as i64
+        ],
+    )
+    .map_err(db)?;
     Ok(())
 }
 
@@ -296,6 +334,8 @@ pub(super) fn save_manual_pages(
         parent,
         inbox: None,
         positions: &[],
+        noop: false,
+        source_path: None,
     };
     save_header(conn, &header, &[])?;
     let mut batch = MarkdownBatch::default();
@@ -625,7 +665,14 @@ fn prepare_writes(
     Ok(batch)
 }
 
-fn finished_summary(id: &str, ops: &[PreparedOp], remaining: usize) -> CompileSummaryDto {
+fn finished_summary(
+    id: &str,
+    ops: &[PreparedOp],
+    remaining: usize,
+    noop: bool,
+    summary: String,
+    source_paths: Vec<String>,
+) -> CompileSummaryDto {
     let count = |outcome| ops.iter().filter(|op| op.outcome == outcome).count();
     CompileSummaryDto {
         changeset_id: id.to_owned(),
@@ -633,6 +680,9 @@ fn finished_summary(id: &str, ops: &[PreparedOp], remaining: usize) -> CompileSu
         pending: count("pending_review"),
         dropped: count("dropped"),
         remaining_paragraphs: remaining,
+        noop,
+        summary,
+        source_paths,
     }
 }
 
@@ -765,6 +815,8 @@ fn apply_pending_review(
         parent: Some(&parent.id),
         inbox: inbox.as_deref(),
         positions: &[],
+        noop: false,
+        source_path: None,
     };
     save_header(conn, &header, &ops)?;
     save_ops(conn, &child, &ops, Some(catalog))?;
@@ -997,7 +1049,8 @@ impl Storage {
         model_alias: &str,
         output: CompilationOutput,
     ) -> Result<InboxItemDetailDto, StorageError> {
-        let (_, summary) = self.apply_compilation(Compilation::Inbox(item), model_alias, output)?;
+        let (_, summary) =
+            self.apply_compilation(Compilation::Inbox(item), model_alias, output, false)?;
         let mut detail = self.inbox_item(&item.id)?;
         detail.compile_summary = Some(summary);
         Ok(detail)
@@ -1009,7 +1062,7 @@ impl Storage {
         model_alias: &str,
         output: CompilationOutput,
     ) -> Result<(ChangesetItemDto, CompileSummaryDto), StorageError> {
-        self.apply_compilation(Compilation::Buffer(batch), model_alias, output)
+        self.apply_compilation(Compilation::Buffer(batch), model_alias, output, false)
     }
 
     pub(crate) fn apply_raw_compilation(
@@ -1017,8 +1070,9 @@ impl Storage {
         source: &Source,
         model_alias: &str,
         output: CompilationOutput,
+        force: bool,
     ) -> Result<(ChangesetItemDto, CompileSummaryDto), StorageError> {
-        self.apply_compilation(Compilation::Raw(source), model_alias, output)
+        self.apply_compilation(Compilation::Raw(source), model_alias, output, force)
     }
 
     fn apply_compilation(
@@ -1026,15 +1080,18 @@ impl Storage {
         compilation: Compilation<'_>,
         model_alias: &str,
         output: CompilationOutput,
+        force: bool,
     ) -> Result<(ChangesetItemDto, CompileSummaryDto), StorageError> {
-        let first = self.commit_compilation(compilation, model_alias, &output);
+        let first = self.commit_compilation(compilation, model_alias, &output, force);
         let (id, time, summary) = match first {
             Err(err) if err.code == "VERSION_CONFLICT" => {
-                self.commit_compilation(compilation, model_alias, &output)?
+                self.commit_compilation(compilation, model_alias, &output, force)?
             }
             result => result?,
         };
-        self.bookkeep(&time, "compile", &output.summary);
+        if !summary.noop {
+            self.bookkeep(&time, "compile", &summary.summary);
+        }
         Ok((load_changeset(&self.connection, &id)?, summary))
     }
 
@@ -1043,6 +1100,7 @@ impl Storage {
         compilation: Compilation<'_>,
         model_alias: &str,
         output: &CompilationOutput,
+        force: bool,
     ) -> Result<(String, String, CompileSummaryDto), StorageError> {
         let live = Catalog::load(self)?;
         let (id, time) = database_identity(&self.connection, STAGE)?;
@@ -1109,7 +1167,7 @@ impl Storage {
         for op in ops.iter().filter(|op| op.outcome != "dropped") {
             covered.extend(source_units(op));
         }
-        let (trigger, inbox, positions, total) = match compilation {
+        let (trigger, inbox, positions, total, source_paths) = match compilation {
             Compilation::Inbox(item) => (
                 "收件箱整理",
                 Some(item.id.as_str()),
@@ -1120,20 +1178,58 @@ impl Storage {
                     .map(|(_, &p)| p)
                     .collect::<Vec<_>>(),
                 item.positions.len(),
+                item.sources
+                    .first()
+                    .map(|s| vec![physical_path(&s.path).to_owned()])
+                    .unwrap_or_default(),
             ),
-            Compilation::Buffer(batch) => ("随手记合批整理", None, Vec::new(), batch.sources.len()),
-            Compilation::Raw(_) => ("手动重新整理", None, Vec::new(), 1),
+            Compilation::Buffer(batch) => {
+                let mut seen = HashSet::new();
+                let paths = batch
+                    .sources
+                    .iter()
+                    .take(output.context.source_count)
+                    .map(|s| s.path.clone())
+                    .filter(|p| seen.insert(p.to_lowercase()))
+                    .collect();
+                (
+                    "随手记合批整理",
+                    None,
+                    Vec::new(),
+                    batch.sources.len(),
+                    paths,
+                )
+            }
+            Compilation::Raw(source) => (
+                if force {
+                    "强制重新整理"
+                } else {
+                    "手动重新整理"
+                },
+                None,
+                Vec::new(),
+                1,
+                vec![source.path.clone()],
+            ),
+        };
+        let is_noop = ops.iter().all(|op| op.outcome == "dropped");
+        let summary_text = if output.summary.trim().is_empty() && is_noop {
+            "AI 评估认为本条内容与现有知识重复或暂无需入库，已跳过写入。".to_owned()
+        } else {
+            output.summary.clone()
         };
         let header = Header {
             id: &id,
             time: &time,
             trigger,
             model: model_alias,
-            summary: &output.summary,
+            summary: &summary_text,
             dropped_claims: output.dropped_claims,
             parent: None,
             inbox,
             positions: &positions,
+            noop: is_noop,
+            source_path: source_paths.first().map(String::as_str),
         };
         save_header(&tx, &header, &ops)?;
         save_ops(&tx, &id, &ops, Some(catalog))?;
@@ -1147,7 +1243,14 @@ impl Storage {
             Compilation::Buffer(source) => source.finish(&tx, &covered)?,
         }
         batch.commit(tx, STAGE)?;
-        let summary = finished_summary(&id, &ops, total.saturating_sub(covered.len()));
+        let summary = finished_summary(
+            &id,
+            &ops,
+            total.saturating_sub(covered.len()),
+            is_noop,
+            summary_text,
+            source_paths,
+        );
         Ok((id, time, summary))
     }
 
@@ -1332,6 +1435,24 @@ impl Storage {
                 kept_modified,
             });
         }
+        let has_inbox_positions: bool = if changeset.status == "noop" {
+            tx.query_row(
+                "SELECT inbox_id IS NOT NULL AND paragraphs_json <> '[]'
+                 FROM wikra_changesets WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(db)?
+        } else {
+            false
+        };
+        if changeset.status == "noop" && !has_inbox_positions {
+            return Ok(RevertChangesetResultDto {
+                changeset,
+                restored,
+                kept_modified,
+            });
+        }
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM wikra_changesets WHERE parent_id = ?1 AND status <> 'reverted')",
             [id], |row| row.get::<_, bool>(0)).map_err(db)? {
             return Err(conflict(STAGE, "这次整理中有后来单独确认写入的修改，请先撤销那条后续记录"));
@@ -1427,6 +1548,8 @@ impl Storage {
             parent: None,
             inbox: None,
             positions: &[],
+            noop: false,
+            source_path: None,
         };
         let tx = self
             .connection
@@ -1454,6 +1577,8 @@ impl Storage {
             parent: None,
             inbox: None,
             positions: &[],
+            noop: false,
+            source_path: None,
         };
         let ops: Vec<_> = edits.iter().map(|(_, op, _)| op.clone()).collect();
         save_header(&tx, &header, &ops)?;
@@ -1810,6 +1935,8 @@ mod tests {
             parent: None,
             inbox: None,
             positions: &[],
+            noop: false,
+            source_path: None,
         };
         save_header(conn, &header, std::slice::from_ref(&op)).unwrap();
         save_ops(conn, &id, &[op], None).unwrap();

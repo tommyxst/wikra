@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "Wikra 网页剪藏",
+  "version": "0.1.0",
+  "description": "一键将网页正文或选中片段剪入本地 Wikra 知识库原文区，并直接打开 Wikra 收件箱。",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "剪藏到 Wikra",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage",
+    "contextMenus"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ]
+}

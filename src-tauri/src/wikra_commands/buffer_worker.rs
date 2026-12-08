@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::json;
@@ -18,19 +19,48 @@ enum Message {
     Stop,
 }
 
-struct BufferWorker(Sender<Message>);
+#[derive(Default, Clone)]
+struct BufferRuntimeState {
+    organizing: bool,
+    last_error: Option<String>,
+    explicit_pending: bool,
+}
+
+type BufferStateMap = Arc<Mutex<HashMap<PathBuf, BufferRuntimeState>>>;
+
+struct BufferWorker {
+    sender: Sender<Message>,
+    states: BufferStateMap,
+}
 
 pub(crate) fn init_buffer_worker(app: &AppHandle) -> std::io::Result<()> {
     let (sender, receiver) = mpsc::channel();
+    let states: BufferStateMap = Arc::default();
+    let worker_states = states.clone();
     let handle = app.clone();
     std::thread::Builder::new()
         .name("wikra-buffer".to_owned())
         .spawn(move || {
             run(receiver, |workspace| {
-                match process_due(&handle, workspace) {
+                match process_due(&handle, workspace, &worker_states) {
                     Ok(()) => true,
                     Err(err) => {
                         eprintln!("Wikra 缓冲队列处理失败（{}）", err.safe_message);
+                        update_state(&worker_states, workspace, |state| {
+                            state.organizing = false;
+                            state.explicit_pending = false;
+                            state.last_error = Some(err.safe_message.clone());
+                        });
+                        emit_to_active(
+                            &handle,
+                            workspace,
+                            "wikra-buffer-updated",
+                            json!({
+                                "bufferSecondsLeft": 0,
+                                "bufferOrganizing": false,
+                                "bufferError": err.safe_message,
+                            }),
+                        );
                         emit_to_active(
                             &handle,
                             workspace,
@@ -42,19 +72,28 @@ pub(crate) fn init_buffer_worker(app: &AppHandle) -> std::io::Result<()> {
                 }
             });
         })?;
-    app.manage(BufferWorker(sender));
+    app.manage(BufferWorker { sender, states });
     Ok(())
 }
 
 pub(crate) fn stop_buffer_worker(app: &AppHandle) {
     if let Some(worker) = app.try_state::<BufferWorker>() {
-        let _ = worker.0.send(Message::Stop);
+        let _ = worker.sender.send(Message::Stop);
     }
+}
+
+fn update_state<R>(
+    states: &BufferStateMap,
+    workspace: &WorkspaceStorage,
+    action: impl FnOnce(&mut BufferRuntimeState) -> R,
+) -> R {
+    let mut map = states.lock().unwrap();
+    action(map.entry(workspace.database_path().to_owned()).or_default())
 }
 
 fn track(app: &AppHandle, workspace: WorkspaceStorage) {
     if let Some(worker) = app.try_state::<BufferWorker>() {
-        let _ = worker.0.send(Message::Wake(workspace));
+        let _ = worker.sender.send(Message::Wake(workspace));
     }
 }
 
@@ -64,14 +103,64 @@ pub(crate) fn wake_active_buffer(app: &AppHandle) {
     }
 }
 
-pub(crate) fn wake_buffer(app: &AppHandle, workspace: WorkspaceStorage, seconds: u32) {
+pub(crate) fn wake_buffer(
+    app: &AppHandle,
+    workspace: WorkspaceStorage,
+    seconds: u32,
+    explicit: bool,
+) {
+    let (organizing, last_error) = if let Some(worker) = app.try_state::<BufferWorker>() {
+        update_state(&worker.states, &workspace, |state| {
+            if explicit {
+                state.explicit_pending = true;
+                state.last_error = None;
+            }
+            (state.organizing, state.last_error.clone())
+        })
+    } else {
+        (false, None)
+    };
     emit_to_active(
         app,
         &workspace,
         "wikra-buffer-updated",
-        json!({ "bufferSecondsLeft": seconds }),
+        json!({
+            "bufferSecondsLeft": seconds,
+            "bufferOrganizing": organizing,
+            "bufferError": last_error,
+        }),
     );
     track(app, workspace);
+}
+
+pub(crate) fn clear_buffer_error_if_empty(
+    app: &AppHandle,
+    workspace: &WorkspaceStorage,
+    is_empty: bool,
+) {
+    if !is_empty {
+        return;
+    }
+    if let Some(worker) = app.try_state::<BufferWorker>() {
+        update_state(&worker.states, workspace, |state| {
+            state.last_error = None;
+            state.explicit_pending = false;
+        });
+    }
+}
+
+pub(crate) fn buffer_runtime_status(
+    app: &AppHandle,
+    workspace: &WorkspaceStorage,
+) -> (bool, Option<String>) {
+    let Some(worker) = app.try_state::<BufferWorker>() else {
+        return (false, None);
+    };
+    let map = worker.states.lock().unwrap();
+    map.get(workspace.database_path())
+        .map_or((false, None), |state| {
+            (state.organizing, state.last_error.clone())
+        })
 }
 
 fn emit_to_active(
@@ -145,16 +234,62 @@ fn refresh_schedule(
     }
 }
 
-fn process_due(app: &AppHandle, workspace: &WorkspaceStorage) -> Result<(), AppError> {
+fn process_due(
+    app: &AppHandle,
+    workspace: &WorkspaceStorage,
+    states: &BufferStateMap,
+) -> Result<(), AppError> {
     let ids = workspace.with_storage(|storage| storage.due_buffer_items())?;
     if ids.is_empty() {
+        let explicit = update_state(states, workspace, |state| {
+            std::mem::take(&mut state.explicit_pending)
+        });
+        if explicit {
+            let has_paused = workspace
+                .with_storage(|storage| storage.list_organize_overview())
+                .is_ok_and(|ov| !ov.buffer_queue.is_empty());
+            if has_paused {
+                let err = AppError::invalid(
+                    "wikra_organize",
+                    "待整理笔记所在文件夹当前不允许发送给模型，请检查文件夹设置",
+                );
+                update_state(states, workspace, |state| {
+                    state.last_error = Some(err.safe_message.clone());
+                });
+                emit_to_active(
+                    app,
+                    workspace,
+                    "wikra-buffer-updated",
+                    json!({
+                        "bufferSecondsLeft": 0,
+                        "bufferOrganizing": false,
+                        "bufferError": err.safe_message,
+                    }),
+                );
+                emit_to_active(
+                    app,
+                    workspace,
+                    "wikra-organize-finished",
+                    json!({ "summary": err.safe_message, "error": err, "explicit": true }),
+                );
+            }
+        }
         return Ok(());
     }
+    let explicit = update_state(states, workspace, |state| {
+        state.organizing = true;
+        state.last_error = None;
+        std::mem::take(&mut state.explicit_pending)
+    });
     emit_to_active(
         app,
         workspace,
         "wikra-buffer-updated",
-        json!({ "bufferSecondsLeft": 0 }),
+        json!({
+            "bufferSecondsLeft": 0,
+            "bufferOrganizing": true,
+            "bufferError": null,
+        }),
     );
     let preferences = settings::settings_path(app).and_then(|path| settings::read(&path));
     let result = preferences
@@ -173,24 +308,48 @@ fn process_due(app: &AppHandle, workspace: &WorkspaceStorage) -> Result<(), AppE
     let quiet = preferences
         .as_ref()
         .is_ok_and(|preferences| preferences.quiet_organize);
-    let payload = match result {
-        Ok((changeset, summary)) => json!({
-            "changesetId": changeset.id,
-            "compileSummary": summary,
-            "quietOrganize": quiet,
-            "summary": (!quiet).then_some(changeset.summary),
-        }),
+    let (payload, last_error) = match result {
+        Ok((changeset, summary)) => {
+            let should_notify = !quiet || explicit || summary.noop;
+            (
+                json!({
+                    "changesetId": changeset.id,
+                    "compileSummary": summary,
+                    "quietOrganize": quiet,
+                    "explicit": explicit,
+                    "summary": should_notify.then_some(changeset.summary),
+                }),
+                None,
+            )
+        }
         Err(err) => {
             workspace.with_storage(|storage| storage.pause_buffer_items(&ids))?;
-            json!({ "summary": err.safe_message, "error": err, "quietOrganize": quiet })
+            let message = err.safe_message.clone();
+            (
+                json!({
+                    "summary": err.safe_message,
+                    "error": err,
+                    "quietOrganize": quiet,
+                    "explicit": explicit,
+                }),
+                Some(message),
+            )
         }
     };
+    update_state(states, workspace, |state| {
+        state.organizing = false;
+        state.last_error = last_error.clone();
+    });
     let seconds = workspace.with_storage(|storage| storage.buffer_seconds_left())?;
     emit_to_active(
         app,
         workspace,
         "wikra-buffer-updated",
-        json!({ "bufferSecondsLeft": seconds }),
+        json!({
+            "bufferSecondsLeft": seconds,
+            "bufferOrganizing": false,
+            "bufferError": last_error,
+        }),
     );
     emit_to_active(app, workspace, "wikra-organize-finished", payload);
     Ok(())
@@ -215,7 +374,7 @@ fn compile_batch(
         let context = storage.prepare_compilation(&batch.sources)?;
         Ok::<_, AppError>((batch, model, context))
     })?;
-    let output = model.compile(context, &batch.sources)?;
+    let output = model.compile(context, &batch.sources, false)?;
     workspace
         .with_storage(|storage| storage.apply_buffer_compilation(&batch, &model.alias, output))
         .map_err(AppError::from)

@@ -278,6 +278,284 @@ impl Storage {
         self.bookkeep(&time, "问答保存", &summary);
         Ok(path)
     }
+
+    pub(crate) fn promote_raw_to_wiki(
+        &mut self,
+        relative_path: &str,
+        title: Option<&str>,
+    ) -> Result<String, StorageError> {
+        let loaded = self.loaded_vault();
+        if loaded.status.needs_repair() || !self.vault_policy_current() {
+            return Err(invalid(STAGE, "文件夹设置异常或已变化，请刷新后再试"));
+        }
+        let dir = loaded
+            .config
+            .resolve_new_page_dir("concept")
+            .ok_or_else(|| invalid(STAGE, "请先在设置中指定知识页文件夹，再存为知识页"))?
+            .to_owned();
+        let physical = physical_path(relative_path);
+        let (raw_key, file) = self
+            .workspace
+            .files
+            .markdown_file_with(physical, &loaded.config, |zone| zone != Zone::Exclude)
+            .map_err(|err| source_error(STAGE, err))?;
+        if loaded.config.is_meta_path(&raw_key)
+            || !(loaded.config.classify(&raw_key) == Zone::Raw || self.is_capture_path(&raw_key))
+        {
+            return Err(invalid(STAGE, "请选择一篇原文或随手记转为知识页"));
+        }
+        let anchor = relative_path
+            .split_once(NOTE_ANCHOR)
+            .map(|(_, anchor)| anchor);
+        let locator = note_locator(&raw_key, anchor);
+        let raw_body = String::from_utf8(
+            read_source_file(&file, &locator).map_err(|err| source_error(STAGE, err))?,
+        )
+        .map_err(|err| source_error(STAGE, io::Error::other(err)))?;
+        let parsed = Markdown::parse(&raw_body);
+        let content_raw = raw_body[parsed.content_start..].trim();
+        if content_raw.is_empty() {
+            return Err(invalid(STAGE, "这篇原文正文为空，无法存为知识页"));
+        }
+        let raw_title = if anchor.is_some() {
+            let derived = note_title(content_raw);
+            if derived.is_empty() {
+                file_stem(&raw_key).to_owned()
+            } else {
+                derived
+            }
+        } else {
+            parsed
+                .value("title")
+                .or(parsed.title.as_deref())
+                .unwrap_or_else(|| file_stem(&raw_key))
+                .to_owned()
+        };
+        let page_title = title
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| raw_title.clone());
+        let base = edit_ops::safe_title(&page_title);
+        let base = if base.is_empty() {
+            "笔记整理".to_owned()
+        } else {
+            base
+        };
+        let catalog = Catalog::load(self)?;
+        let config = &catalog.config;
+        let files = &self.workspace.files;
+        let mut target_path = format!("{dir}/{base}.md");
+        let mut suffix = 2usize;
+        let edit = loop {
+            if !config.is_meta_path(&target_path)
+                && !catalog.paths.contains_key(&target_path.to_lowercase())
+            {
+                let candidate =
+                    MarkdownEdit::load_in(files, &target_path, true, STAGE, config, |zone| {
+                        zone == Zone::Wiki
+                    })?;
+                if candidate.before.is_none() {
+                    break candidate;
+                }
+            }
+            target_path = format!("{dir}/{base}-{suffix}.md");
+            suffix += 1;
+        };
+        let cleaned_lines: Vec<String> = content_raw
+            .lines()
+            .map(|line| {
+                if let Some((before, rest)) = line.split_once("<!-- fmd-note:") {
+                    if let Some((_, after)) = rest.split_once("-->") {
+                        format!("{}{}", before.trim_end(), after)
+                    } else {
+                        line.to_owned()
+                    }
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect();
+        let mut cleaned = cleaned_lines.join("\n").trim().to_owned();
+        let expected_h1 = format!("# {}", page_title.trim());
+        if let Some(first_line) = cleaned.lines().next()
+            && first_line.trim() == expected_h1
+        {
+            cleaned = cleaned[first_line.len()..].trim_start().to_owned();
+        }
+        let cleaned = rewrite_relative_images(&cleaned, &raw_key, &edit.key);
+        let today: String = self
+            .connection
+            .query_row("SELECT date('now', 'localtime')", [], |row| row.get(0))
+            .map_err(db)?;
+        let link_target = raw_key
+            .strip_suffix(".md")
+            .or_else(|| raw_key.strip_suffix(".MD"))
+            .unwrap_or(&raw_key);
+        let link_label = inline_text(&raw_title, 120).replace(['|', '[', ']'], " ");
+        let after = format!(
+            "---\ntype: concept\ncreated: {today}\naliases: []\nwikra-managed: true\n---\n\n# {}\n\n{cleaned}\n\n## 原文出处\n\n- [[{link_target}|{link_label}]]\n",
+            inline_text(&page_title, 120),
+        );
+        let path = edit.key.clone();
+        let summary = format!("将原文《{raw_title}》存为知识页《{page_title}》");
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let (_, time, batch) = apply::save_manual_pages(
+            &tx,
+            "手动存为知识页",
+            &summary,
+            None,
+            vec![(edit, page_title, after)],
+        )?;
+        batch.commit(tx, STAGE)?;
+        self.bookkeep(&time, "手动存为知识页", &summary);
+        Ok(path)
+    }
+}
+
+fn rewrite_relative_images(markdown: &str, source_path: &str, target_path: &str) -> String {
+    let source_dir = parent_dir_segments(source_path);
+    let target_dir = parent_dir_segments(target_path);
+    if source_dir == target_dir {
+        return markdown.to_owned();
+    }
+    let mut out = String::with_capacity(markdown.len());
+    let mut in_fence = false;
+    for (idx, line) in markdown.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            out.push_str(line);
+            continue;
+        }
+        if in_fence || !line.contains("![") {
+            out.push_str(line);
+            continue;
+        }
+        out.push_str(&rewrite_images_in_line(line, &source_dir, &target_dir));
+    }
+    out
+}
+
+fn rewrite_images_in_line(line: &str, source_dir: &[&str], target_dir: &[&str]) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut in_code = false;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            in_code = !in_code;
+            out.push('`');
+            i += 1;
+            continue;
+        }
+        if !in_code && bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            if let Some((rewritten, next_i)) = try_rewrite_image_at(line, i, source_dir, target_dir)
+            {
+                out.push_str(&rewritten);
+                i = next_i;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn try_rewrite_image_at(
+    line: &str,
+    start: usize,
+    source_dir: &[&str],
+    target_dir: &[&str],
+) -> Option<(String, usize)> {
+    let rest = &line[start + 2..];
+    let alt_end = rest.find("](")?;
+    let alt = &rest[..alt_end];
+    let dest_start = start + 2 + alt_end + 2;
+    let after_open = &line[dest_start..];
+    let close_rel = after_open.find(')')?;
+    let raw_inner = &after_open[..close_rel];
+    let trimmed = raw_inner.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (url_part, suffix, wrapped_angles) = if let Some(inner) = trimmed.strip_prefix('<') {
+        let angle_end = inner.find('>')?;
+        (&inner[..angle_end], &inner[angle_end + 1..], true)
+    } else if let Some(ws) = trimmed.find(char::is_whitespace) {
+        (&trimmed[..ws], &trimmed[ws..], false)
+    } else {
+        (trimmed, "", false)
+    };
+    let rewritten = rebase_vault_relative_path(url_part, source_dir, target_dir)?;
+    let formatted_dest = if wrapped_angles || rewritten.contains(char::is_whitespace) {
+        format!("<{rewritten}>{suffix}")
+    } else {
+        format!("{rewritten}{suffix}")
+    };
+    Some((
+        format!("![{alt}]({formatted_dest})"),
+        dest_start + close_rel + 1,
+    ))
+}
+
+fn parent_dir_segments(path: &str) -> Vec<&str> {
+    let mut segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    segs.pop();
+    segs
+}
+
+fn rebase_vault_relative_path(
+    url: &str,
+    source_dir: &[&str],
+    target_dir: &[&str],
+) -> Option<String> {
+    let clean = url.trim();
+    if clean.is_empty()
+        || clean.starts_with('/')
+        || clean.starts_with('#')
+        || clean.contains("://")
+        || clean.to_ascii_lowercase().starts_with("data:")
+        || clean.to_ascii_lowercase().starts_with("mailto:")
+        || clean.to_ascii_lowercase().starts_with("file:")
+    {
+        return None;
+    }
+    let normalized = clean.replace('\\', "/");
+    let mut resolved: Vec<String> = source_dir.iter().map(|s| (*s).to_owned()).collect();
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                resolved.pop()?;
+            }
+            part => resolved.push(part.to_owned()),
+        }
+    }
+    if resolved.is_empty() {
+        return None;
+    }
+    let mut common = 0usize;
+    while common < target_dir.len()
+        && common < resolved.len()
+        && target_dir[common].eq_ignore_ascii_case(&resolved[common])
+    {
+        common += 1;
+    }
+    let mut out = Vec::new();
+    for _ in common..target_dir.len() {
+        out.push("..".to_owned());
+    }
+    out.extend(resolved[common..].iter().cloned());
+    Some(out.join("/"))
 }
 
 fn verified_answer_quote(

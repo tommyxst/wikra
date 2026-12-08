@@ -321,6 +321,47 @@ async fn in_workspace_state<T: Send + 'static>(
     })?
 }
 
+pub(crate) fn ensure_main_window(window: &WebviewWindow) -> Result<(), AppError> {
+    if window.label() != MAIN_WINDOW {
+        return Err(AppError::invalid("window", "请在主窗口执行此操作"));
+    }
+    Ok(())
+}
+
+pub(crate) fn capture_is_active(app: &AppHandle) -> bool {
+    app.state::<DesktopWindows>().capture_active()
+}
+
+pub(crate) fn active_or_resumed_workspace(
+    app: &AppHandle,
+) -> Result<Option<(WorkspaceStorage, String)>, AppError> {
+    let state_binding = app.state::<Mutex<WorkspaceState>>();
+    let mut state = state_binding.lock().map_err(|_| {
+        AppError::from_message(
+            "WORKSPACE_UNAVAILABLE",
+            "workspace",
+            false,
+            "工作区状态不可用，请重启应用",
+        )
+    })?;
+    if let Some(ws) = state.active.clone() {
+        return Ok(Some((ws, state.root.clone())));
+    }
+    let settings_file = settings::settings_path(app)?;
+    if state.resume(&settings_file)?.is_some()
+        && let Some(ws) = state.active.clone()
+    {
+        return Ok(Some((ws, state.root.clone())));
+    }
+    Ok(None)
+}
+
+pub(crate) fn active_workspace_root(app: &AppHandle) -> Option<String> {
+    let state_binding = app.state::<Mutex<WorkspaceState>>();
+    let state = state_binding.lock().ok()?;
+    state.active.as_ref().map(|_| state.root.clone())
+}
+
 pub(crate) fn active_workspace(app: &AppHandle) -> Result<Option<WorkspaceStorage>, AppError> {
     let state = app.state::<Mutex<WorkspaceState>>();
     let state = state.lock().map_err(|_| {
@@ -562,14 +603,23 @@ fn on_tray_menu(app: &AppHandle, event: MenuEvent) {
 }
 
 fn show_workbench(app: &AppHandle) -> Result<(), AppError> {
+    let _ = show_workbench_window(app)?;
+    Ok(())
+}
+
+/// Shows/focuses the main workbench window, rebuilding it if closed to tray.
+/// Returns `Ok(true)` if the main window already existed, `Ok(false)` if freshly rebuilt.
+pub(crate) fn show_workbench_window(app: &AppHandle) -> Result<bool, AppError> {
     app.state::<DesktopWindows>()
         .allow_window_action()
         .map_err(|msg| AppError::from_message("WINDOW_BUSY", "window", true, msg))?;
-    let window = match app.get_webview_window(MAIN_WINDOW) {
-        Some(window) => window,
-        None => build_window(app, MAIN_WINDOW)?,
+    let (existed, window) = match app.get_webview_window(MAIN_WINDOW) {
+        Some(window) => (true, window),
+        None => (false, build_window(app, MAIN_WINDOW)?),
     };
-    focus_window(&window)
+    let _ = window.show();
+    focus_window(&window)?;
+    Ok(existed)
 }
 
 async fn request_exit(app: &AppHandle) -> Result<(), AppError> {
@@ -958,6 +1008,7 @@ pub(crate) async fn commit_capture_v2(
         .and_then(|path| settings::read(&path))
         .unwrap_or_default();
     let mode = capture_commit_mode(&mode, &preferences)?;
+    let explicit_now = matches!(mode, CaptureMode::Now);
     let (receipt, workspace) = with_draft_workspace(window, session, move |storage| {
         let record = storage.save_record_with_buffer(
             &request_id,
@@ -970,7 +1021,12 @@ pub(crate) async fn commit_capture_v2(
     })
     .await?;
     if receipt.queued {
-        crate::wikra_commands::wake_buffer(&app, workspace, receipt.buffer_seconds_left);
+        crate::wikra_commands::wake_buffer(
+            &app,
+            workspace,
+            receipt.buffer_seconds_left,
+            explicit_now,
+        );
     }
     Ok(receipt)
 }

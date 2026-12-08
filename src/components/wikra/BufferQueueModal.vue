@@ -8,6 +8,8 @@ const props = defineProps<{
   items: BufferQueueItem[]
   secondsLeft: number
   busy: boolean
+  organizing?: boolean
+  bufferError?: string | null
 }>()
 
 const emit = defineEmits<{
@@ -43,6 +45,13 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           以下笔记已安全保存为本地原文。写错了可在倒计时结束前移出本次整理（本地原文会保留）。
         </p>
 
+        <div v-if="organizing" class="cs-gentle-note" role="status">
+          正在后台调用 AI 整理这些笔记，请稍候…
+        </div>
+        <div v-else-if="bufferError" class="cs-revert-blocked" role="alert">
+          <span>上次整理失败（队列已暂停）：{{ bufferError }}</span>
+        </div>
+
         <div v-for="n in items" :key="n.id" class="ops-row">
           <div class="ops-row-main">
             <span class="ops-row-title">{{ n.title }}</span>
@@ -65,9 +74,9 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           v-if="items.length > 0"
           type="button"
           class="btn primary sm"
-          :disabled="busy"
+          :disabled="busy || organizing"
           @click="emit('flushNow')"
-        >{{ busy ? '正在开始…' : '立即整理' }}</button>
+        >{{ organizing ? '正在整理…' : busy ? '正在开始…' : bufferError ? '重试整理' : '立即整理' }}</button>
       </div>
     </div>
   </div>

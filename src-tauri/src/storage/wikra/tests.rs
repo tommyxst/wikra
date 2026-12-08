@@ -600,16 +600,35 @@ fn saves_stub_receipts_and_only_completes_the_original_once() {
         .read_document_detail(&full.summary.raw_path)
         .unwrap();
     assert_eq!(raw.source_url.as_deref(), full.summary.url.as_deref());
+    // 人工编辑网页剪藏允许保存并同步收件箱段落，但旧 update_note 命令仍拒绝直接覆盖收件箱记录
+    storage
+        .toggle_inbox_paragraph(&full.summary.id, &full.paragraphs[0].id)
+        .unwrap();
+    let edited_clip = "## 正文\r\n\r\n第一段\r\n\r\n修改后的第二段";
+    storage
+        .save_markdown_document(&raw.path, &raw.content_hash, edited_clip)
+        .unwrap();
+    let after_edit = storage.inbox_item(&full.summary.id).unwrap();
+    assert_eq!(after_edit.paragraphs.len(), 2);
+    assert!(after_edit.paragraphs[0].highlighted);
+    assert_eq!(after_edit.paragraphs[1].text, "修改后的第二段");
+    assert!(!after_edit.paragraphs[1].highlighted);
+    let edited_raw = storage
+        .read_document_detail(&full.summary.raw_path)
+        .unwrap();
+    storage
+        .save_markdown_document(&edited_raw.path, &edited_raw.content_hash, pasted)
+        .unwrap();
+    let restored_raw = storage
+        .read_document_detail(&full.summary.raw_path)
+        .unwrap();
     assert_eq!(
         storage
-            .save_markdown_document(&raw.path, &raw.content_hash, "覆写原文")
-            .unwrap_err()
-            .code,
-        "INVALID_INPUT",
-    );
-    assert_eq!(
-        storage
-            .update_note(&raw.path, &raw.content_hash, "旧命令也不能覆写")
+            .update_note(
+                &restored_raw.path,
+                &restored_raw.content_hash,
+                "旧命令也不能覆写"
+            )
             .unwrap_err()
             .code,
         "INVALID_INPUT"
@@ -1009,7 +1028,7 @@ fn enabled_model_receives_selected_evidence_and_generates_teachback() {
         .unwrap();
     let model = ModelAccess::load(&storage).unwrap().unwrap();
     let context = storage.prepare_compilation(&plan.sources).unwrap();
-    let output = model.compile(context, &plan.sources).unwrap();
+    let output = model.compile(context, &plan.sources, false).unwrap();
     let compiled = storage
         .apply_inbox_compilation(&plan, &model.alias, output)
         .unwrap();
@@ -1207,7 +1226,7 @@ fn manually_reorganizes_latest_raw_text_into_multiple_revertible_pages() {
     let current_raw = format!("{raw}\n\n");
     fs::write(dir.0.join(path), &current_raw).unwrap();
     let (change, summary) = storage
-        .apply_raw_compilation(&source, "fixture", output)
+        .apply_raw_compilation(&source, "fixture", output, false)
         .unwrap();
     assert_eq!(change.trigger, "手动重新整理");
     assert_eq!(summary.applied, 2);
@@ -1347,5 +1366,690 @@ fn saves_chat_under_a_custom_title_with_only_verified_quotes_and_undo() {
         storage
             .save_answer_to_wiki("conv", "reply", Some(source), None)
             .is_err()
+    );
+}
+
+#[test]
+fn resolve_new_page_dir_falls_back_to_first_wiki_root_when_unset() {
+    let mut config = VaultConfig::standard();
+    config.wiki_roots = vec!["70-knowledge".to_owned()];
+    config.raw_dirs = vec!["90-raw".to_owned(), "00-inbox/webclip".to_owned()];
+    config.capture_dir = "90-raw".to_owned();
+    config.clips_dir = "00-inbox/webclip".to_owned();
+    config.new_page_dir = None;
+    config.type_dirs = crate::vault_config::VaultTypeDirs::default();
+
+    assert_eq!(config.resolve_new_page_dir("concept"), Some("70-knowledge"));
+    assert_eq!(
+        config.resolve_new_page_dir("synthesis"),
+        Some("70-knowledge")
+    );
+
+    config.wiki_roots.clear();
+    assert_eq!(config.resolve_new_page_dir("concept"), None);
+}
+
+#[test]
+fn manual_save_allows_raw_capture_edit_and_keeps_ai_raw_immutable() {
+    let dir = TestDir::new();
+    let mut storage = standard_vault(&dir);
+    let saved = storage
+        .save_record_with_buffer(
+            "req-raw-edit",
+            "draft-raw-edit",
+            1,
+            "# 仅保存草稿\n\n第一版正文内容",
+            Some(CaptureMode::Only),
+        )
+        .unwrap();
+    let receipt = storage.capture_receipt(saved).unwrap();
+    let before = storage.read_document_detail(&receipt.path).unwrap();
+    let updated_body = before
+        .body
+        .replace("第一版正文内容", "手动修改后的随手记正文");
+    storage
+        .save_markdown_document(&before.path, &before.content_hash, &updated_body)
+        .unwrap();
+    let after = storage.read_document_detail(&receipt.path).unwrap();
+    assert!(after.body.contains("手动修改后的随手记正文"));
+    let notes = storage.list_notes().unwrap();
+    assert!(notes[0].body_preview.contains("手动修改后的随手记正文"));
+    let hits = storage.global_search("手动修改后的随手记", 10).unwrap();
+    assert!(hits.iter().any(|hit| hit.target_path == receipt.path));
+
+    // AI 仍严格禁止修改 raw/ 原件
+    assert!(
+        storage
+            .append_human_understanding(&receipt.path, "不能写入原文区")
+            .is_err()
+    );
+    let source = storage
+        .prepare_raw_reorganization(&receipt.path, true)
+        .unwrap();
+    let output = compiled_output(
+        &mut storage,
+        std::slice::from_ref(&source),
+        "误写原文",
+        Some(&receipt.path),
+        &[(1, "手动修改后的随手记正文")],
+    );
+    assert!(
+        storage
+            .apply_raw_compilation(&source, "fixture", output, false)
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(dir.0.join(&receipt.path)).unwrap(),
+        updated_body
+    );
+}
+
+#[test]
+fn noop_compilation_records_reason_source_path_and_excludes_heatmap() {
+    let dir = TestDir::new();
+    let mut storage = standard_vault(&dir);
+    let raw_path = "raw/notes/2026-12-08.md";
+    storage
+        .create_markdown_document(raw_path, "晚上吃什么好呢？随便记一句测试。")
+        .unwrap();
+    let source = storage.prepare_raw_reorganization(raw_path, true).unwrap();
+    let context = storage
+        .prepare_compilation(std::slice::from_ref(&source))
+        .unwrap();
+    let output = fixture_output(
+        context,
+        std::slice::from_ref(&source),
+        json!({
+            "routes": [],
+            "noop": true,
+            "summary": "该记录偏日常随感，暂未包含需要沉淀为长期知识页的事实或结论。",
+            "ops": []
+        }),
+    );
+    let (change, summary) = storage
+        .apply_raw_compilation(&source, "fixture", output, false)
+        .unwrap();
+    assert!(summary.noop);
+    assert_eq!(summary.applied, 0);
+    assert_eq!(summary.source_paths, vec![raw_path.to_owned()]);
+    assert!(summary.summary.contains("日常随感"));
+    assert_eq!(change.status, "noop");
+    assert_eq!(change.source_path.as_deref(), Some(raw_path));
+    assert!(change.page_paths.is_empty());
+
+    let overview = storage.list_organize_overview().unwrap();
+    assert_eq!(overview.changesets[0].status, "noop");
+    assert_eq!(
+        overview.changesets[0].source_path.as_deref(),
+        Some(raw_path)
+    );
+    let vault_overview = storage.get_wikra_overview().unwrap();
+    assert_eq!(vault_overview.total_compiles_18w, 0);
+    assert!(vault_overview.heatmap.iter().all(|day| day.compiles == 0));
+
+    let revert = storage.revert_changeset(&change.id).unwrap();
+    assert!(revert.restored.is_empty());
+    assert!(revert.kept_modified.is_empty());
+}
+
+#[test]
+fn promote_raw_to_wiki_creates_reversible_page_in_custom_wiki_root() {
+    let dir = TestDir::new();
+    fs::create_dir_all(dir.0.join("70-knowledge")).unwrap();
+    fs::create_dir_all(dir.0.join("90-raw")).unwrap();
+    let mut storage = Storage::open(&dir.0, Path::new("90-raw"), STATE_DIR).unwrap();
+    let loaded = storage.read_vault_config();
+    let mut config = VaultConfig::standard();
+    config.wiki_roots = vec!["70-knowledge".to_owned()];
+    config.raw_dirs = vec!["90-raw".to_owned()];
+    config.capture_dir = "90-raw".to_owned();
+    config.clips_dir = "90-raw".to_owned();
+    config.new_page_dir = None;
+    config.type_dirs = crate::vault_config::VaultTypeDirs::default();
+    config.index_path = Some("70-knowledge/index.md".to_owned());
+    config.log_path = Some("70-knowledge/log.md".to_owned());
+    storage
+        .persist_vault_config(&loaded.revision, config)
+        .unwrap();
+
+    let saved = storage
+        .save_record_with_buffer(
+            "req-promote",
+            "draft-promote",
+            1,
+            "# 本地检索设计\n\n采用 FTS5 trigram 支持中文零分词召回。",
+            Some(CaptureMode::Only),
+        )
+        .unwrap();
+    let receipt = storage.capture_receipt(saved).unwrap();
+    let created_path = storage
+        .promote_raw_to_wiki(&receipt.path, Some("本地检索设计"))
+        .unwrap();
+    assert!(created_path.starts_with("70-knowledge/"));
+    let wiki = storage.read_document_detail(&created_path).unwrap();
+    assert!(wiki.body.contains("FTS5 trigram"));
+    assert!(!wiki.body.contains("<!-- fmd-note:"));
+    assert!(wiki.body.contains("## 原文出处"));
+
+    let raw = storage.read_document_detail(&receipt.path).unwrap();
+    assert!(raw.linked_wiki_paths.contains(&created_path));
+
+    let overview = storage.list_organize_overview().unwrap();
+    assert_eq!(overview.changesets[0].trigger, "手动存为知识页");
+    assert_eq!(overview.changesets[0].status, "applied");
+    let reverted = storage
+        .revert_changeset(&overview.changesets[0].id)
+        .unwrap();
+    assert_eq!(reverted.restored, vec![created_path.clone()]);
+    assert!(!dir.0.join(&created_path).exists());
+}
+
+#[test]
+fn force_compile_injects_force_instruction_into_model_prompt() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let dir = TestDir::new();
+    let mut storage = standard_vault(&dir);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let config = crate::model::ModelSettings::new(&endpoint, "fixture-model", true).unwrap();
+    storage.save_service_config("model", &config, "").unwrap();
+    let server = std::thread::spawn(move || {
+        for expected_force in [false, true] {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = BufReader::new(stream);
+            let mut length = None;
+            loop {
+                let mut header = String::new();
+                assert!(request.read_line(&mut header).unwrap() > 0);
+                if header.trim().is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut bytes = vec![0; length.unwrap()];
+            request.read_exact(&mut bytes).unwrap();
+            let request_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let system_prompt = request_json["messages"][0]["content"].as_str().unwrap();
+            assert_eq!(
+                system_prompt.contains("用户本次明确要求强制整理这份笔记"),
+                expected_force
+            );
+            let completion = fixture_response("强制整理测试", None, &[(1, "测试强制整理语句")]);
+            let response = json!({
+                "choices": [{ "finish_reason": "stop", "message": { "content": completion.to_string() } }]
+            })
+            .to_string();
+            write!(
+                request.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            )
+            .unwrap();
+        }
+    });
+    let raw_path = "raw/notes/2026-12-08.md";
+    storage
+        .create_markdown_document(raw_path, "# 笔记\n\n测试强制整理语句")
+        .unwrap();
+    let source = storage.prepare_raw_reorganization(raw_path, true).unwrap();
+    let model = ModelAccess::load(&storage).unwrap().unwrap();
+    let ctx1 = storage
+        .prepare_compilation(std::slice::from_ref(&source))
+        .unwrap();
+    model
+        .compile(ctx1, std::slice::from_ref(&source), false)
+        .unwrap();
+    let ctx2 = storage
+        .prepare_compilation(std::slice::from_ref(&source))
+        .unwrap();
+    model
+        .compile(ctx2, std::slice::from_ref(&source), true)
+        .unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn review_regressions_protect_block_boundaries_scoped_promote_and_relative_images() {
+    let dir = TestDir::new();
+    let mut storage = standard_vault(&dir);
+    let first = storage
+        .save_record_with_buffer(
+            "req-first",
+            "draft-first",
+            1,
+            "第一条仅保存内容，不应被第二条带走",
+            Some(CaptureMode::Only),
+        )
+        .unwrap();
+    let first_receipt = storage.capture_receipt(first).unwrap();
+    let second = storage
+        .save_record_with_buffer(
+            "req-second",
+            "draft-second",
+            1,
+            "第二条独立快记\n\n![架构图](diagram.png)",
+            Some(CaptureMode::Only),
+        )
+        .unwrap();
+    let second_receipt = storage.capture_receipt(second).unwrap();
+    assert_eq!(first_receipt.path, second_receipt.path);
+
+    // 破坏每日快记的 ## HH:MM <!-- fmd-note:... --> 标记必须被拒绝保存
+    let daily = storage.read_document_detail(&first_receipt.path).unwrap();
+    let broken = daily.body.replacen("## ", "### ", 1);
+    assert_eq!(
+        storage
+            .save_markdown_document(&daily.path, &daily.content_hash, &broken)
+            .unwrap_err()
+            .code,
+        "INVALID_INPUT"
+    );
+
+    // 按单条定位符存为知识页：仅包含第二条快记，并改写相对图片路径
+    let second_block: String = storage
+        .connection
+        .query_row(
+            "SELECT block_id FROM notes WHERE id = ?1",
+            [&second_receipt.note_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let second_locator = format!("{}#fmd-note:{second_block}", second_receipt.path);
+    let wiki_path = storage
+        .promote_raw_to_wiki(&second_locator, Some("单条快记转知识页"))
+        .unwrap();
+    let wiki = storage.read_document_detail(&wiki_path).unwrap();
+    assert!(wiki.body.contains("第二条独立快记"));
+    assert!(!wiki.body.contains("第一条仅保存内容"));
+    assert!(wiki.body.contains("![架构图](../../raw/notes/diagram.png)"));
+
+    // 重启后仍能识别数据库里已暂停（due_at IS NULL）的整理队列
+    let queued = storage
+        .save_record_with_buffer(
+            "req-paused",
+            "draft-paused",
+            1,
+            "待暂停测试记录",
+            Some(CaptureMode::Queue(60)),
+        )
+        .unwrap();
+    storage.pause_buffer_items(&[queued.record_id]).unwrap();
+    let ov = storage.list_organize_overview().unwrap();
+    assert_eq!(ov.buffer_queue.len(), 1);
+    assert!(ov.buffer_error.is_some());
+}
+
+#[test]
+fn review_regressions_inbox_edit_keeps_stub_dedups_flags_and_remaps_revert_positions() {
+    let dir = TestDir::new();
+    let mut storage = standard_vault(&dir);
+
+    // 1. 编辑 stub 收据的标题不会误将其变为 full
+    let stub_clip = prepare_clip(
+        "http://127.0.0.1:19/stub-edit-check".to_owned(),
+        Some("网页收藏".to_owned()),
+    )
+    .unwrap();
+    let stub = storage.create_inbox_item(stub_clip).unwrap();
+    assert_eq!(stub.summary.fetch_status, "stub");
+    let stub_doc = storage
+        .read_document_detail(&stub.summary.raw_path)
+        .unwrap();
+    storage
+        .save_markdown_document(
+            &stub_doc.path,
+            &stub_doc.content_hash,
+            &format!("# 修改后的收据标题\n\n{}", stub_doc.body),
+        )
+        .unwrap();
+    let after_stub_edit = storage.inbox_item(&stub.summary.id).unwrap();
+    assert_eq!(after_stub_edit.summary.fetch_status, "stub");
+
+    // 2. 相同文本段落分别保留状态，且开头插入新段后撤销仍清对段落
+    let clip_body = "# 双节剪藏\n\n重复段落\n\n待提炼段落\n\n重复段落\n";
+    let clip = storage
+        .create_inbox_item(prepare_clip(clip_body.to_owned(), None).unwrap())
+        .unwrap();
+    storage
+        .toggle_inbox_paragraph(&clip.summary.id, &clip.paragraphs[0].id)
+        .unwrap();
+    storage
+        .toggle_inbox_paragraph(&clip.summary.id, &clip.paragraphs[1].id)
+        .unwrap();
+    // 提炼第 2 段（index 1）
+    let plan = storage
+        .prepare_inbox_compile(&clip.summary.id, CompileMode::Excerpt)
+        .unwrap()
+        .unwrap();
+    let output = compiled_output(
+        &mut storage,
+        &plan.sources,
+        "剪藏测试页",
+        None,
+        &[(2, "待提炼段落")],
+    );
+    let compiled = storage
+        .apply_inbox_compilation(&plan, "fixture", output)
+        .unwrap();
+    let cs_id = compiled
+        .compile_summary
+        .as_ref()
+        .unwrap()
+        .changeset_id
+        .clone();
+
+    // 在开头插入一段并保存：原 0 -> 1（重复段落，仅第一处高亮），原 1 -> 2（待提炼段落，已提炼），原 2 -> 3（重复段落，未高亮）
+    let raw_doc = storage
+        .read_document_detail(&clip.summary.raw_path)
+        .unwrap();
+    let edited = raw_doc
+        .body
+        .replacen("# 双节剪藏\n\n", "# 双节剪藏\n\n新增开头段落\n\n", 1);
+    storage
+        .save_markdown_document(&raw_doc.path, &raw_doc.content_hash, &edited)
+        .unwrap();
+    let shifted = storage.inbox_item(&clip.summary.id).unwrap();
+    assert_eq!(shifted.paragraphs.len(), 4);
+    assert!(shifted.paragraphs[1].highlighted);
+    assert!(!shifted.paragraphs[3].highlighted);
+    assert!(shifted.paragraphs[2].compiled);
+
+    // 撤销原变更集：应当清掉位移后的第 2 段（“待提炼段落”）的 compiled 标记
+    storage.revert_changeset(&cs_id).unwrap();
+    let after_revert = storage.inbox_item(&clip.summary.id).unwrap();
+    assert!(!after_revert.paragraphs[2].compiled);
+
+    // 3. 收件箱 noop 不应把选段锁成 compiled，且 noop 优先记录 noopReason
+    let plan2 = storage
+        .prepare_inbox_compile(&clip.summary.id, CompileMode::Excerpt)
+        .unwrap()
+        .unwrap();
+    let ctx2 = storage.prepare_compilation(&plan2.sources).unwrap();
+    let noop_out = fixture_output(
+        ctx2,
+        &plan2.sources,
+        json!({
+            "noop": true,
+            "noopReason": "仅包含例行提示，无需写入知识页",
+            "summary": "无改动",
+            "routes": [],
+            "ops": []
+        }),
+    );
+    let noop_res = storage
+        .apply_inbox_compilation(&plan2, "fixture", noop_out)
+        .unwrap();
+    let noop_summary = noop_res.compile_summary.unwrap();
+    assert!(noop_summary.noop);
+    assert!(noop_summary.summary.contains("例行提示"));
+    // 撤销收件箱 noop 记录后，选段应恢复为未提炼状态以允许重新勾选重试
+    storage
+        .revert_changeset(&noop_summary.changeset_id)
+        .unwrap();
+    let after_noop_revert = storage.inbox_item(&clip.summary.id).unwrap();
+    assert!(after_noop_revert.paragraphs.iter().all(|p| !p.compiled));
+}
+
+#[test]
+fn browser_clip_ingest_supports_obsidian_frontmatter_idempotency_stub_completion_and_reclip() {
+    use crate::storage::wikra::inbox::BrowserClipInput;
+
+    let dir = TestDir::new();
+    let mut storage = standard_vault(&dir);
+
+    // 1. 先写入一个抓取失败的 URL stub，再由浏览器剪藏自动原地补全
+    let stub_url = "https://example.com/articles/wikra-clip";
+    let stub = storage
+        .create_inbox_item(
+            prepare_clip(stub_url.to_owned(), Some("待补全文章".to_owned())).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(stub.summary.fetch_status, "stub");
+    let stub_id = stub.summary.id.clone();
+
+    let req1 = "0123456789abcdef0123456789abcdef".to_owned();
+    let completed = storage
+        .ingest_browser_clip(BrowserClipInput {
+            request_id: req1.clone(),
+            url: stub_url.to_owned(),
+            title: "Wikra 网页剪藏设计".to_owned(),
+            markdown: "# Wikra 网页剪藏设计\n\n第一段正文内容。\n\n第二段关键结论。".to_owned(),
+            author: Some("Alice: Reviewer".to_owned()),
+            published: Some("2026-12-08".to_owned()),
+            tags: vec![
+                "#clippings".to_owned(),
+                "架构/笔记".to_owned(),
+                "clippings".to_owned(),
+            ],
+            note: Some("重点关注幂等与单实例唤起".to_owned()),
+            scope: "full".to_owned(),
+        })
+        .unwrap();
+    assert!(completed.stub_completed);
+    assert!(!completed.duplicated);
+    assert_eq!(completed.item.summary.id, stub_id);
+    assert_eq!(completed.item.summary.fetch_status, "full");
+    let raw_text = fs::read_to_string(dir.0.join(&completed.item.summary.raw_path)).unwrap();
+    assert!(raw_text.starts_with("---\n"));
+    assert!(raw_text.contains("source: \"https://example.com/articles/wikra-clip\""));
+    assert!(raw_text.contains("author: \"Alice: Reviewer\""));
+    assert!(raw_text.contains("  - \"clippings\""));
+    assert!(raw_text.contains("  - \"架构/笔记\""));
+    assert!(raw_text.contains("> 批注：重点关注幂等与单实例唤起"));
+    // 顶部重复 H1 不应双写
+    assert_eq!(raw_text.matches("# Wikra 网页剪藏设计").count(), 1);
+
+    // 2. 新请求（新 request_id）剪藏同一 URL：新增独立快照，绝不覆写原件，并附带 previous_clip_date
+    let req2 = "fedcba9876543210fedcba9876543210".to_owned();
+    let reclip = storage
+        .ingest_browser_clip(BrowserClipInput {
+            request_id: req2.clone(),
+            url: stub_url.to_owned(),
+            title: "Wikra 网页剪藏设计".to_owned(),
+            markdown: "精选摘录段落：只保留关键一句。".to_owned(),
+            author: None,
+            published: None,
+            tags: vec![],
+            note: None,
+            scope: "selection".to_owned(),
+        })
+        .unwrap();
+    assert!(!reclip.stub_completed);
+    assert!(!reclip.duplicated);
+    assert_eq!(reclip.item.summary.id, req2);
+    assert_ne!(
+        reclip.item.summary.raw_path,
+        completed.item.summary.raw_path
+    );
+    assert!(reclip.previous_clip_date.is_some());
+    assert!(reclip.item.summary.raw_path.starts_with("raw/clips/"));
+    // 第一次剪藏的文件保持完好
+    assert_eq!(
+        fs::read_to_string(dir.0.join(&completed.item.summary.raw_path)).unwrap(),
+        raw_text
+    );
+
+    // 3. 同一 request_id 重放必须幂等返回同一条记录，不新建文件
+    let replay = storage
+        .ingest_browser_clip(BrowserClipInput {
+            request_id: req2.clone(),
+            url: stub_url.to_owned(),
+            title: "重复发送的标题".to_owned(),
+            markdown: "不应写入".to_owned(),
+            author: None,
+            published: None,
+            tags: vec![],
+            note: None,
+            scope: "selection".to_owned(),
+        })
+        .unwrap();
+    assert!(replay.duplicated);
+    assert_eq!(replay.item.summary.id, req2);
+    assert_eq!(replay.item.summary.raw_path, reclip.item.summary.raw_path);
+
+    // 4. 手动编辑剪藏原件同步更新收件箱标题与 source URL，AI 仍不可修改 raw/
+    let raw_doc = storage
+        .read_document_detail(&reclip.item.summary.raw_path)
+        .unwrap();
+    let edited = raw_doc
+        .body
+        .replace("title: \"Wikra 网页剪藏设计\"", "title: \"人工修订标题\"")
+        .replace(
+            "source: \"https://example.com/articles/wikra-clip\"",
+            "source: \"https://example.com/articles/updated-url\"",
+        );
+    storage
+        .save_markdown_document(&raw_doc.path, &raw_doc.content_hash, &edited)
+        .unwrap();
+    let after_edit = storage.inbox_item(&req2).unwrap();
+    assert_eq!(after_edit.summary.title, "人工修订标题");
+    assert_eq!(
+        after_edit.summary.url.as_deref(),
+        Some("https://example.com/articles/updated-url")
+    );
+
+    // 5. 非法 requestId 或非 http(s) URL 必须拒绝
+    assert_eq!(
+        storage
+            .ingest_browser_clip(BrowserClipInput {
+                request_id: "not-hex".to_owned(),
+                url: stub_url.to_owned(),
+                title: "t".to_owned(),
+                markdown: "body".to_owned(),
+                author: None,
+                published: None,
+                tags: vec![],
+                note: None,
+                scope: "full".to_owned(),
+            })
+            .err()
+            .unwrap()
+            .code,
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        storage
+            .ingest_browser_clip(BrowserClipInput {
+                request_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                url: "javascript:alert(1)".to_owned(),
+                title: "t".to_owned(),
+                markdown: "body".to_owned(),
+                author: None,
+                published: None,
+                tags: vec![],
+                note: None,
+                scope: "full".to_owned(),
+            })
+            .err()
+            .unwrap()
+            .code,
+        "INVALID_INPUT"
+    );
+
+    // 6. 回归测试：重启后重放原 stub 补全 requestId 仍保持幂等，不生成重复快照
+    let replay_completed = storage
+        .ingest_browser_clip(BrowserClipInput {
+            request_id: req1.clone(),
+            url: stub_url.to_owned(),
+            title: "重启后重放".to_owned(),
+            markdown: "不应新建文件".to_owned(),
+            author: None,
+            published: None,
+            tags: vec![],
+            note: None,
+            scope: "full".to_owned(),
+        })
+        .unwrap();
+    assert!(replay_completed.duplicated);
+    assert!(replay_completed.stub_completed);
+    assert_eq!(replay_completed.item.summary.id, stub_id);
+
+    // 7. 回归测试：超过 120 字符的长 URL 保留完整，url_only 保留标签与批注，且手工编辑过的 stub 绝不被自动补全覆盖
+    let long_url = format!(
+        "https://example.com/very/long/article/path/{}?utm=1&ref=wikra-browser-clipper-regression-check",
+        "segment-".repeat(16)
+    );
+    assert!(long_url.len() > 140);
+    let url_only_req = "11112222333344445555666677778888".to_owned();
+    let stub_bookmark = storage
+        .ingest_browser_clip(BrowserClipInput {
+            request_id: url_only_req.clone(),
+            url: long_url.clone(),
+            title: "长链接书签".to_owned(),
+            markdown: String::new(),
+            author: None,
+            published: None,
+            tags: vec!["bookmark".to_owned(), "长链测试".to_owned()],
+            note: Some("稍后补全全文".to_owned()),
+            scope: "url_only".to_owned(),
+        })
+        .unwrap();
+    assert_eq!(stub_bookmark.item.summary.fetch_status, "stub");
+    let stub_file_text =
+        fs::read_to_string(dir.0.join(&stub_bookmark.item.summary.raw_path)).unwrap();
+    assert!(stub_file_text.contains(&long_url));
+    assert!(stub_file_text.contains("长链测试"));
+    assert!(stub_file_text.contains("> 批注：稍后补全全文"));
+
+    // 人工在「编辑原文」里修改这个 stub 并保存
+    let stub_detail = storage
+        .read_document_detail(&stub_bookmark.item.summary.raw_path)
+        .unwrap();
+    let manually_edited_stub = format!("{}\n我的手写补充笔记，绝不能被覆盖。\n", stub_detail.body);
+    storage
+        .save_markdown_document(
+            &stub_detail.path,
+            &stub_detail.content_hash,
+            &manually_edited_stub,
+        )
+        .unwrap();
+    // 修改后长 URL 在收件箱里也保持完整不被 120 字符截断
+    assert_eq!(
+        storage
+            .inbox_item(&url_only_req)
+            .unwrap()
+            .summary
+            .url
+            .as_deref(),
+        Some(long_url.as_str())
+    );
+
+    // 再次从扩展剪藏同一长 URL 正文：必须另存为新快照，绝不覆盖人工修改过的 stub！
+    let full_after_manual_req = "99998888777766665555444433332222".to_owned();
+    let full_after_manual = storage
+        .ingest_browser_clip(BrowserClipInput {
+            request_id: full_after_manual_req.clone(),
+            url: long_url.clone(),
+            title: "长链接全文".to_owned(),
+            markdown: "这是后来剪藏的完整正文内容。".to_owned(),
+            author: None,
+            published: None,
+            tags: vec!["clippings".to_owned()],
+            note: None,
+            scope: "full".to_owned(),
+        })
+        .unwrap();
+    assert!(!full_after_manual.stub_completed);
+    assert_ne!(
+        full_after_manual.item.summary.raw_path,
+        stub_bookmark.item.summary.raw_path
+    );
+    assert!(
+        fs::read_to_string(dir.0.join(&stub_bookmark.item.summary.raw_path))
+            .unwrap()
+            .contains("我的手写补充笔记，绝不能被覆盖。")
     );
 }

@@ -227,6 +227,9 @@ pub(crate) struct CompileSummaryDto {
     pub pending: usize,
     pub dropped: usize,
     pub remaining_paragraphs: usize,
+    pub noop: bool,
+    pub summary: String,
+    pub source_paths: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -255,6 +258,7 @@ pub(crate) struct ChangesetItemDto {
     pub note: String,
     pub parent_id: Option<String>,
     pub dropped_claims: usize,
+    pub source_path: Option<String>,
     pub page_paths: Vec<String>,
     pub pages: Vec<ChangesetPageDto>,
     pub ops: Vec<ChangesetOpDto>,
@@ -663,6 +667,8 @@ pub(crate) struct OrganizeOverviewDto {
     pub suggestions: Vec<OrganizeSuggestionDto>,
     pub buffer_queue: Vec<BufferQueueItemDto>,
     pub buffer_seconds_left: u32,
+    pub buffer_organizing: bool,
+    pub buffer_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -693,4 +699,43 @@ pub(crate) struct GlobalSearchHitDto {
     pub subtitle: String,
     pub target_path: String,
     pub citation_id: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ClipperStatusDto {
+    pub enabled: bool,
+    pub listening: bool,
+    pub port: u16,
+    pub bound_port: Option<u16>,
+    pub protocol_registered: bool,
+    pub protocol_matches_current_exe: bool,
+    pub protocol_target_path: Option<String>,
+    pub token_linked: bool,
+    pub extension_dir_path: String,
+    pub extension_dir_exists: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingClipperPairDto {
+    pub pair_id: String,
+    pub code: String,
+    pub client_name: String,
+    pub expires_in_sec: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingClipOpenDto {
+    pub vault_root: String,
+    pub inbox_id: String,
+    pub title: String,
+    pub raw_path: String,
+    pub duplicated: bool,
+    pub stub_completed: bool,
+    pub previous_clip_date: Option<String>,
+    pub silent: bool,
+    pub focus_deferred_reason: Option<String>,
 }

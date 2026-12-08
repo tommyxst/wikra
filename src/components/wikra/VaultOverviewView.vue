@@ -603,6 +603,10 @@ function submitInlineConflict() {
 // ============================================================================
 const recentChangesets = computed(() => (props.organizeOverview?.changesets ?? []).slice(0, 3))
 
+function isNoopChangeset(cs: { status: string; pagePaths: string[]; ops: unknown[] }): boolean {
+  return cs.status === 'noop' || (cs.status === 'applied' && cs.pagePaths.length === 0 && cs.ops.length === 0)
+}
+
 // ============================================================================
 // Tile 6: Pending Inbox & Read-only MCP Bar (Magnetic Pull Button)
 // ============================================================================
@@ -1262,10 +1266,16 @@ onUnmounted(() => {
               <div class="lr-main">
                 <div class="lr-title" :title="cs.summary">{{ cs.summary }}</div>
                 <div class="lr-meta">
-                  {{ cs.time }} · 涉及 {{ cs.pagePaths.length }} 篇<template v-if="cs.droppedClaims > 0"> · 滤除 {{ cs.droppedClaims }} 条无出处</template>
+                  <template v-if="isNoopChangeset(cs)">
+                    {{ cs.time }} · AI 评估暂无需写入
+                  </template>
+                  <template v-else>
+                    {{ cs.time }} · 涉及 {{ cs.pagePaths.length }} 篇<template v-if="cs.droppedClaims > 0"> · 滤除 {{ cs.droppedClaims }} 条无出处</template>
+                  </template>
                 </div>
               </div>
               <span v-if="cs.status === 'reverted'" class="lr-rev-tag">已撤销</span>
+              <span v-else-if="isNoopChangeset(cs)" class="lr-rev-tag">暂无需写入</span>
               <button
                 v-else
                 type="button"

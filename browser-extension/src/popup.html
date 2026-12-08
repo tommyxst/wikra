@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wikra 网页剪藏</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="shell" id="app">
+    <!-- Top Header -->
+    <header class="head">
+      <div class="brand">
+        <div class="glyph" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/>
+          </svg>
+        </div>
+        <span class="brand-name">Wikra 剪藏</span>
+      </div>
+      <div class="head-right">
+        <span id="conn-pill" class="pill">检测中…</span>
+        <button type="button" id="theme-btn" class="icon-btn" title="切换深浅主题">◐</button>
+        <button type="button" id="settings-btn" class="icon-btn" title="连接与默认设置">⚙</button>
+      </div>
+    </header>
+
+    <!-- Target Vault Strip -->
+    <div id="vault-strip" class="vault-strip hidden">
+      <div class="vault-target">
+        <span class="muted">存入：</span>
+        <strong id="vault-label" class="mono"></strong>
+      </div>
+      <span class="pill subtle">仅限本机连接</span>
+    </div>
+
+    <!-- Inline Settings Panel -->
+    <section id="view-settings" class="panel hidden">
+      <div class="panel-head">
+        <strong>扩展连接设置</strong>
+        <button type="button" id="settings-close-btn" class="btn quiet xs">返回</button>
+      </div>
+      <div class="field">
+        <label for="cfg-port">Wikra 本机端口（127.0.0.1）</label>
+        <div class="inline-row">
+          <input id="cfg-port" type="number" min="1024" max="65535" class="input mono" value="39812">
+          <button type="button" id="cfg-save-port-btn" class="btn sm primary">保存并检测</button>
+        </div>
+      </div>
+      <label class="check-row">
+        <input id="cfg-silent-default" type="checkbox">
+        <span>默认静默存入（剪藏后不切换 Wikra 窗口）</span>
+      </label>
+      <div class="field">
+        <label>配对状态</label>
+        <div class="inline-row between">
+          <span id="cfg-token-status" class="hint">未配对</span>
+          <div class="inline-row">
+            <button type="button" id="cfg-repair-btn" class="btn sm">重新配对</button>
+            <button type="button" id="cfg-disconnect-btn" class="btn sm danger-outline">清除配对</button>
+          </div>
+        </div>
+      </div>
+      <p id="cfg-feedback" class="notice hidden"></p>
+    </section>
+
+    <!-- Unpaired Onboarding View -->
+    <section id="view-pair" class="panel hidden">
+      <div class="pair-intro">
+        <strong>首次使用：连接本机 Wikra</strong>
+        <p class="hint">无需复制密钥，点击下方按钮后在 Wikra 窗口核对 6 位验证码即可完成安全配对。</p>
+      </div>
+
+      <div id="pair-idle">
+        <div class="field">
+          <label for="pair-port">本机端口（默认 39812）</label>
+          <input id="pair-port" type="number" min="1024" max="65535" class="input mono" value="39812">
+        </div>
+        <button type="button" id="pair-start-btn" class="btn primary full">一键连接 Wikra</button>
+        <p id="pair-error" class="notice error hidden"></p>
+
+        <details class="manual-box">
+          <summary>备用：手动粘贴配对密钥</summary>
+          <p class="hint">在「Wikra 设置 → 浏览器网页剪藏」点击「复制配对密钥（备用）」后粘贴至此：</p>
+          <input id="manual-token-input" type="password" class="input mono" placeholder="粘贴 64 位配对密钥">
+          <button type="button" id="manual-token-save-btn" class="btn sm full">保存并验证连接</button>
+        </details>
+      </div>
+
+      <div id="pair-waiting" class="hidden">
+        <p class="hint">请在 Wikra 弹窗中核对下方 6 位验证码并点击「允许连接」：</p>
+        <div id="pair-code-display" class="code-box mono">--- · ---</div>
+        <div class="inline-row between">
+          <span id="pair-countdown" class="hint">等待确认中（60s）…</span>
+          <button type="button" id="pair-cancel-btn" class="btn quiet xs">取消</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Cold-Start Wakeup Progress View -->
+    <section id="view-waking" class="panel hidden">
+      <strong id="waking-title">正在唤醒本机 Wikra…</strong>
+      <p class="hint">你可以直接关闭弹窗，后台会自动等待 Wikra 启动并完成剪藏。</p>
+      <ol class="wake-steps">
+        <li id="wake-step-1" class="done">已通过 wikra:// 协议唤醒 Wikra</li>
+        <li id="wake-step-2" class="active">等待本地剪藏服务就绪…</li>
+        <li id="wake-step-3">自动重放剪藏请求并打开文章</li>
+      </ol>
+      <div class="inline-row end">
+        <button type="button" id="wake-cancel-btn" class="btn quiet sm">取消等待</button>
+      </div>
+    </section>
+
+    <!-- Main Clip Form View -->
+    <main id="view-clip" class="panel hidden">
+      <!-- Page Restricted / Offline Banner -->
+      <div id="clip-banner" class="notice hidden"></div>
+
+      <!-- Scope Switcher -->
+      <div id="scope-row" class="scope-row">
+        <div class="segmented" role="group" aria-label="剪藏范围">
+          <button type="button" id="scope-full" class="seg-btn active">整页正文</button>
+          <button type="button" id="scope-selection" class="seg-btn">仅选中内容</button>
+        </div>
+        <span id="word-count-chip" class="hint mono">0 字</span>
+      </div>
+
+      <!-- Selection Excerpt Preview -->
+      <div id="selection-preview-box" class="excerpt-box hidden">
+        <span class="excerpt-label">已自动捕获页面选中文本</span>
+        <p id="selection-preview-text" class="excerpt-text"></p>
+      </div>
+
+      <!-- Restricted Page Manual Paste / Bookmark Mode -->
+      <div id="restricted-box" class="restricted-box hidden">
+        <p id="restricted-msg" class="hint"></p>
+        <textarea
+          id="manual-body-input"
+          class="textarea"
+          rows="4"
+          placeholder="也可直接粘贴需要剪藏的正文内容（留空则仅收藏当前网页链接）…"
+        ></textarea>
+      </div>
+
+      <!-- Editable Title -->
+      <div class="field">
+        <label for="clip-title">标题</label>
+        <input id="clip-title" type="text" class="input" placeholder="网页标题">
+      </div>
+
+      <!-- Tags Input -->
+      <div class="field">
+        <label for="tag-input">标签</label>
+        <div class="tag-box" id="tag-box">
+          <div id="tag-chips" class="tag-chips"></div>
+          <input id="tag-input" type="text" class="tag-input" placeholder="输入标签按回车添加…">
+        </div>
+      </div>
+
+      <!-- Collapsible 1-line Note -->
+      <div class="note-wrap">
+        <button type="button" id="note-toggle-btn" class="link-btn">+ 添加一句批注（可选）</button>
+        <textarea
+          id="clip-note"
+          class="textarea hidden"
+          rows="2"
+          placeholder="写一句为什么收藏这篇（会以引用块放在正文顶部）…"
+        ></textarea>
+      </div>
+
+      <!-- Primary Action & Silent Option -->
+      <div class="cta-block">
+        <button type="button" id="clip-submit-btn" class="btn primary full">
+          <span id="clip-submit-label">剪藏并打开 Wikra</span>
+          <kbd class="kbd">Ctrl+↵</kbd>
+        </button>
+        <label class="check-row quiet-check">
+          <input id="clip-silent-check" type="checkbox">
+          <span>静默存入（不切换窗口）</span>
+        </label>
+      </div>
+
+      <!-- Always-available Offline Fallback Row -->
+      <div class="fallback-row">
+        <button type="button" id="copy-md-btn" class="btn quiet sm">复制 Markdown</button>
+        <button type="button" id="download-md-btn" class="btn quiet sm">下载 .md</button>
+      </div>
+
+      <!-- Inline Feedback / Error / Result Banner -->
+      <div id="result-box" class="result-box hidden">
+        <p id="result-text" class="result-text"></p>
+        <div id="result-actions" class="result-actions"></div>
+      </div>
+    </main>
+
+    <!-- Loading Skeleton -->
+    <div id="view-loading" class="panel center-panel">
+      <span class="hint">正在提取网页内容并检测本机 Wikra…</span>
+    </div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

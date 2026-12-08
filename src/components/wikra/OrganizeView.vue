@@ -35,6 +35,10 @@ const props = defineProps<{
   loading: boolean
   error: UiError | null
   bufferSecondsLeft: number
+  bufferOrganizing?: boolean
+  bufferError?: string | null
+  reorganizingRaw?: boolean
+  promotingRaw?: boolean
   revertingId: string
   lintReport: LintReport | null
   lintLoading: boolean
@@ -54,6 +58,9 @@ const emit = defineEmits<{
   openCapture: []
   openConflict: [id: string]
   openWiki: [path: string]
+  openRaw: [path: string]
+  forceReorganizeRaw: [path: string]
+  promoteRawToWiki: [path: string]
   openBufferQueue: []
   flushBuffer: []
   revertChangeset: [id: string]
@@ -88,6 +95,8 @@ const lastResolvedConflict = computed(() =>
 )
 const changesets = computed(() => props.overview?.changesets || [])
 const bufferCount = computed(() => props.overview?.bufferQueue.length || 0)
+const isBufferOrganizing = computed(() => Boolean(props.bufferOrganizing ?? props.overview?.bufferOrganizing))
+const activeBufferError = computed(() => props.bufferError ?? props.overview?.bufferError ?? null)
 
 // Strictly never assumed on overview; only lit up after opening diff detail or hitting VERSION_CONFLICT.
 const externalModifiedMap = ref<Record<string, boolean>>({})
@@ -545,8 +554,19 @@ function opOutcomeBadge(cs: ChangesetItem, op: ChangesetOp): { text: string; ton
   return { text: '已记录', tone: '', clickable: false }
 }
 
+function isNoopChangeset(cs: ChangesetItem): boolean {
+  return (
+    cs.status === 'noop'
+    || (cs.status === 'applied' && (cs.pagePaths?.length || 0) === 0 && (cs.ops?.length || 0) === 0)
+  )
+}
+
+function effectiveChangesetStatus(cs: ChangesetItem): string {
+  return isNoopChangeset(cs) ? 'noop' : cs.status
+}
+
 function canRevertChangeset(cs: ChangesetItem): boolean {
-  if (cs.status === 'reverted') return false
+  if (cs.status === 'reverted' || isNoopChangeset(cs)) return false
   const hasAppliedPage = (cs.pages || []).some((p) => p.state === 'applied')
   const hasPendingOp = (cs.ops || []).some((o) => o.outcome === 'pending_review')
   if (cs.pages && cs.pages.length > 0) {
@@ -968,21 +988,44 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
 
         <!-- Right Column: Buffer Banner + Multi-page Changesets -->
         <div class="org-col">
-          <div v-if="bufferSecondsLeft > 0 || bufferCount > 0" class="buffer-banner">
-            <div>
-              <strong>有 {{ bufferCount || 1 }} 条新笔记正在等待合并整理</strong>
-              <div style="font-size:12px;color:var(--text-secondary);margin-top:2px;">
-                <template v-if="bufferSecondsLeft > 0">
-                  将在 <strong class="mono">{{ formatCountdown(bufferSecondsLeft) }}</strong> 后自动开始，写错了可先移出。
-                </template>
-                <template v-else>
-                  正在准备合并整理，写错了可先移出本次队列。
-                </template>
-              </div>
+          <div
+            v-if="bufferSecondsLeft > 0 || bufferCount > 0 || isBufferOrganizing || activeBufferError"
+            class="buffer-banner"
+            :class="{ 'is-error': Boolean(activeBufferError && !isBufferOrganizing) }"
+          >
+            <div style="flex:1 1 220px;min-width:0;">
+              <template v-if="isBufferOrganizing">
+                <strong>正在整理 {{ bufferCount || 1 }} 条随手记…</strong>
+                <div style="font-size:12px;color:var(--text-secondary);margin-top:2px;">
+                  AI 正在分析内容并核验原文出处，完成后会自动更新记录与知识页。
+                </div>
+              </template>
+              <template v-else-if="activeBufferError">
+                <strong style="color:var(--error);">上次整理未能完成（队列已暂停）</strong>
+                <div style="font-size:12px;color:var(--text-secondary);margin-top:2px;word-break:break-word;">
+                  {{ activeBufferError }}
+                </div>
+              </template>
+              <template v-else>
+                <strong>有 {{ bufferCount || 1 }} 条新笔记正在等待合并整理</strong>
+                <div style="font-size:12px;color:var(--text-secondary);margin-top:2px;">
+                  <template v-if="bufferSecondsLeft > 0">
+                    将在 <strong class="mono">{{ formatCountdown(bufferSecondsLeft) }}</strong> 后自动开始，写错了可先移出。
+                  </template>
+                  <template v-else>
+                    正在等待后台开始整理，可点击右侧按钮立即整理或查看队列。
+                  </template>
+                </div>
+              </template>
             </div>
             <div class="row-flex" style="flex:none;">
               <button type="button" class="btn sm" @click="emit('openBufferQueue')">查看 / 撤回</button>
-              <button type="button" class="btn primary sm" @click="emit('flushBuffer')">立即整理</button>
+              <button
+                type="button"
+                class="btn primary sm"
+                :disabled="isBufferOrganizing"
+                @click="emit('flushBuffer')"
+              >{{ isBufferOrganizing ? '整理中…' : activeBufferError ? '重试整理' : '立即整理' }}</button>
             </div>
           </div>
 
@@ -1005,8 +1048,8 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
               >
                 <div class="row-between">
                   <strong style="font-size:13px;word-break:break-word;">{{ cs.summary }}</strong>
-                  <span class="pill" :class="changesetStatusTone(cs.status)">
-                    {{ changesetStatusLabel(cs.status) }}
+                  <span class="pill" :class="changesetStatusTone(effectiveChangesetStatus(cs))">
+                    {{ changesetStatusLabel(effectiveChangesetStatus(cs)) }}
                   </span>
                 </div>
 
@@ -1025,6 +1068,42 @@ function canRevertChangeset(cs: ChangesetItem): boolean {
                 </div>
 
                 <div v-if="cs.note" class="hint">{{ cs.note }}</div>
+
+                <div v-if="isNoopChangeset(cs)" class="cs-noop-box" role="note">
+                  <div class="cs-noop-reason">
+                    <strong>跳过原因：</strong>
+                    <span>{{ cs.summary || 'AI 评估认为本条内容暂无需沉淀为长期知识页，已跳过写入。' }}</span>
+                  </div>
+                  <div v-if="cs.sourcePath" class="row-flex">
+                    <button
+                      type="button"
+                      class="btn primary xs"
+                      :disabled="reorganizingRaw || promotingRaw"
+                      @click="emit('forceReorganizeRaw', cs.sourcePath)"
+                    >{{ reorganizingRaw ? '正在整理…' : '强制按笔记整理' }}</button>
+                    <button
+                      type="button"
+                      class="btn xs"
+                      :disabled="promotingRaw || reorganizingRaw"
+                      @click="emit('promoteRawToWiki', cs.sourcePath)"
+                    >{{ promotingRaw ? '保存中…' : '直接存为知识页' }}</button>
+                    <button
+                      v-if="cs.trigger === '收件箱整理' && cs.status === 'noop'"
+                      type="button"
+                      class="btn xs"
+                      :disabled="revertingId === cs.id"
+                      @click="emit('revertChangeset', cs.id)"
+                    >{{ revertingId === cs.id ? '恢复中…' : '恢复选段可重试' }}</button>
+                    <button
+                      type="button"
+                      class="btn quiet xs"
+                      @click="emit('openRaw', cs.sourcePath)"
+                    >打开原文</button>
+                  </div>
+                  <span v-else class="hint">
+                    可前往左侧「原文」打开对应随手记，手动点击「整理进知识库」或「存为知识页」。
+                  </span>
+                </div>
 
                 <div v-if="cs.droppedClaims > 0" class="cs-gentle-note">
                   已自动过滤 {{ cs.droppedClaims }} 条在原文中找不到原话出处的总结（未写入知识库）

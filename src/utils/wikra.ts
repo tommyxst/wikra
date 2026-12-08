@@ -48,6 +48,8 @@ export function changesetStatusLabel(status: string): string {
       return '已部分撤销'
     case 'reverted':
       return '已撤销'
+    case 'noop':
+      return '暂无需写入'
     default:
       return '整理记录'
   }
@@ -60,6 +62,8 @@ export function changesetStatusTone(status: string): string {
     case 'partial':
       return 'warning'
     case 'partially_reverted':
+      return 'info'
+    case 'noop':
       return 'info'
     default:
       return ''

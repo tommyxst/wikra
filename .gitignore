@@ -1,5 +1,6 @@
 node_modules/
 dist/
+browser-extension/wikra-web-clipper-mv3.zip
 src-tauri/target/
 src-tauri/gen/
 .impeccable/

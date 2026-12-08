@@ -351,8 +351,10 @@ fn request_json_inner(
 
 #[cfg(windows)]
 pub(crate) use windows::{
-    ForegroundWindow, credential_exists, open_file_default, open_url_default, read_credential,
-    rename_new_file, reveal_file_in_explorer, write_credential,
+    ForegroundWindow, SingleInstanceGuard, credential_exists, open_file_default,
+    open_folder_in_explorer, open_url_default, read_credential, register_wikra_protocol,
+    rename_new_file, reveal_file_in_explorer, unregister_wikra_protocol, wikra_protocol_status,
+    write_credential,
 };
 
 #[cfg(windows)]

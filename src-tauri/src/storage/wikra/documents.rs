@@ -812,15 +812,26 @@ impl Storage {
         edit.commit(tx, Some(body), STAGE)
     }
 
+    #[cfg(test)]
     pub(crate) fn save_markdown_document(
         &mut self,
         path: &str,
         expected_hash: &str,
         body: &str,
     ) -> Result<String, StorageError> {
+        let (key, _) = self.save_markdown_document_with_notes(path, expected_hash, body)?;
+        Ok(key)
+    }
+
+    pub(crate) fn save_markdown_document_with_notes(
+        &mut self,
+        path: &str,
+        expected_hash: &str,
+        body: &str,
+    ) -> Result<(String, Vec<String>), StorageError> {
         let loaded = self.loaded_vault();
-        if loaded.config.classify(path) == Zone::Raw {
-            return Err(invalid(STAGE, "原件只能在相应的原文操作中更新"));
+        if loaded.status.needs_repair() {
+            return Err(invalid(STAGE, "文件夹配置文件异常，请先修复后再保存"));
         }
         let tx = self
             .connection
@@ -833,7 +844,9 @@ impl Storage {
             STAGE,
             &loaded.config,
             |zone| {
-                zone == Zone::Wiki || zone == Zone::Human && loaded.status != ConfigStatus::Sidecar
+                zone == Zone::Raw
+                    || zone == Zone::Wiki
+                    || zone == Zone::Human && loaded.status != ConfigStatus::Sidecar
             },
         )?;
         if edit
@@ -843,8 +856,10 @@ impl Storage {
         {
             return Err(conflict(STAGE, "Markdown 已在外部被修改，请刷新后重试"));
         }
-        ensure_editable(&tx, &edit.key, STAGE)?;
-        edit.commit(tx, Some(body), STAGE)
+        super::inbox::sync_edited_inbox_item(&tx, &edit.key, body)?;
+        let changed_notes = sync_edited_capture_notes(&tx, &edit.key, body)?;
+        let key = edit.commit(tx, Some(body), STAGE)?;
+        Ok((key, changed_notes))
     }
 
     pub(crate) fn append_human_understanding(
@@ -1207,4 +1222,94 @@ pub(crate) fn find_excerpt_for_terms(text: &str, query: &SearchQuery) -> Option<
             .take(160)
             .collect(),
     )
+}
+
+fn sync_edited_capture_notes(
+    tx: &Connection,
+    path: &str,
+    body: &str,
+) -> Result<Vec<String>, StorageError> {
+    let db_err = |err| database_error(STAGE, None, err);
+    let rows = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, source_id, block_id, body_hash, organize_json
+                 FROM notes
+                 WHERE relative_path = ?1",
+            )
+            .map_err(db_err)?;
+        stmt.query_map([path], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })
+        .map_err(db_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_err)?
+    };
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut changed_ids = Vec::new();
+    for (id, source_id, block_id, old_body_hash, organize_json) in rows {
+        let (text, content_hash) = if let Some(marker) = block_id.as_deref() {
+            let Some(block) = block_body(body, marker) else {
+                return Err(invalid(
+                    STAGE,
+                    "每日随手记中的时间标题（## HH:MM <!-- fmd-note:... -->）用于定位单条快记，请保留该二级标题与注释标记后再保存",
+                ));
+            };
+            (block, revision_hash(block.as_bytes()))
+        } else {
+            let stripped = if !source_id.is_empty() {
+                body.strip_prefix(&capture_header(&id, &source_id))
+                    .unwrap_or(body)
+            } else {
+                body
+            };
+            (stripped, revision_hash(body.as_bytes()))
+        };
+        let new_body_hash = revision_hash(text.as_bytes());
+        if new_body_hash == old_body_hash {
+            continue;
+        }
+        changed_ids.push(id.clone());
+        let next_organize_json = if let Some(mut result) = organize_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<OrganizeResultDto>(raw).ok())
+        {
+            result.source_changed = true;
+            serde_json::to_string(&result).ok().or(organize_json)
+        } else {
+            organize_json
+        };
+        tx.execute(
+            "UPDATE notes
+             SET title = ?2, body_preview = ?3, content_hash = ?4, body_hash = ?5,
+                 organize_json = ?6, ov_memory_status = 'pending',
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE id = ?1",
+            params![
+                id,
+                note_title(text),
+                note_preview(text),
+                content_hash,
+                new_body_hash,
+                next_organize_json,
+            ],
+        )
+        .map_err(db_err)?;
+    }
+    if !changed_ids.is_empty() {
+        tx.execute(
+            "UPDATE notes SET ov_resource_status = 'pending' WHERE relative_path = ?1",
+            [path],
+        )
+        .map_err(db_err)?;
+    }
+    Ok(changed_ids)
 }

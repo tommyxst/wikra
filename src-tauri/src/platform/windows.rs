@@ -3,6 +3,9 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 
 use super::display_local_path;
 
@@ -179,6 +182,91 @@ pub(crate) fn reveal_file_in_explorer(path: &Path) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+pub(crate) fn open_folder_in_explorer(path: &Path) -> Result<(), String> {
+    let clean = display_local_path(path);
+    std::process::Command::new("explorer.exe")
+        .arg(clean)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+const WIKRA_PROTOCOL_KEY: &str = r"Software\Classes\wikra";
+
+pub(crate) fn register_wikra_protocol(exe_path: &Path) -> Result<(), String> {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+
+    let clean_exe = display_local_path(exe_path);
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (root, _) = hkcu
+        .create_subkey(WIKRA_PROTOCOL_KEY)
+        .map_err(|err| format!("无法写入当前用户协议注册表：{err}"))?;
+    root.set_value("", &"URL:Wikra Protocol")
+        .map_err(|err| format!("无法写入协议名称：{err}"))?;
+    root.set_value("URL Protocol", &"")
+        .map_err(|err| format!("无法写入协议标记：{err}"))?;
+    let (icon_key, _) = root
+        .create_subkey("DefaultIcon")
+        .map_err(|err| format!("无法写入协议图标：{err}"))?;
+    icon_key
+        .set_value("", &format!("\"{clean_exe}\",0"))
+        .map_err(|err| format!("无法写入图标路径：{err}"))?;
+    let (cmd_key, _) = root
+        .create_subkey(r"shell\open\command")
+        .map_err(|err| format!("无法写入协议启动命令：{err}"))?;
+    cmd_key
+        .set_value("", &format!("\"{clean_exe}\" \"%1\""))
+        .map_err(|err| format!("无法写入协议启动路径：{err}"))?;
+    Ok(())
+}
+
+pub(crate) fn unregister_wikra_protocol() -> Result<(), String> {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    match hkcu.delete_subkey_all(WIKRA_PROTOCOL_KEY) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("无法移除当前用户协议注册：{err}")),
+    }
+}
+
+pub(crate) fn wikra_protocol_status(current_exe: &Path) -> (bool, bool, Option<String>) {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(cmd_key) = hkcu.open_subkey(format!(r"{WIKRA_PROTOCOL_KEY}\shell\open\command")) else {
+        return (false, false, None);
+    };
+    let Ok(command): io::Result<String> = cmd_key.get_value("") else {
+        return (false, false, None);
+    };
+    let target = extract_registered_exe(&command);
+    let current = display_local_path(current_exe);
+    let matches = target
+        .as_deref()
+        .is_some_and(|registered| registered.eq_ignore_ascii_case(&current));
+    (true, matches, target)
+}
+
+fn extract_registered_exe(command: &str) -> Option<String> {
+    let trimmed = command.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let exe = rest[..end].trim();
+        (!exe.is_empty()).then(|| exe.to_owned())
+    } else {
+        trimmed
+            .split_whitespace()
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ForegroundWindow {
     handle: isize,
@@ -238,9 +326,110 @@ unsafe extern "system" {
     ) -> *mut c_void;
 }
 
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const EVENT_MODIFY_STATE: u32 = 0x0002;
+const WAIT_OBJECT_0: u32 = 0;
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\WikraDesktopSingleInstance";
+const SINGLE_INSTANCE_WAKE_EVENT: &str = "Local\\WikraDesktopWakeEvent";
+
+pub(crate) struct SingleInstanceGuard {
+    mutex_handle: isize,
+    wake_event: isize,
+}
+
+impl SingleInstanceGuard {
+    /// Returns `Some(guard)` if this process owns the primary desktop instance; returns `None` if
+    /// another Wikra process is already running (signaling it to show unless `silent` is true).
+    pub(crate) fn acquire_or_wake_existing(silent: bool) -> Option<Self> {
+        let mutex_name = wide(SINGLE_INSTANCE_MUTEX);
+        let mutex = unsafe { CreateMutexW(null(), 0, mutex_name.as_ptr()) };
+        if mutex.is_null() {
+            return Some(Self {
+                mutex_handle: 0,
+                wake_event: 0,
+            });
+        }
+        let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if already_exists {
+            unsafe { CloseHandle(mutex) };
+            if !silent {
+                let event_name = wide(SINGLE_INSTANCE_WAKE_EVENT);
+                let ev = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr()) };
+                if !ev.is_null() {
+                    unsafe {
+                        SetEvent(ev);
+                        CloseHandle(ev);
+                    }
+                }
+            }
+            return None;
+        }
+        let event_name = wide(SINGLE_INSTANCE_WAKE_EVENT);
+        let wake_event = unsafe { CreateEventW(null(), 0, 0, event_name.as_ptr()) };
+        Some(Self {
+            mutex_handle: mutex as isize,
+            wake_event: wake_event as isize,
+        })
+    }
+
+    pub(crate) fn spawn_wake_listener(
+        &self,
+        stop: Arc<AtomicBool>,
+        on_wake: impl Fn() + Send + 'static,
+    ) -> Option<JoinHandle<()>> {
+        if self.wake_event == 0 {
+            return None;
+        }
+        let ev = self.wake_event;
+        thread::Builder::new()
+            .name("wikra-instance-wake".into())
+            .spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let wait = unsafe { WaitForSingleObject(ev as *mut c_void, 250) };
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if wait == WAIT_OBJECT_0 {
+                        on_wake();
+                    }
+                }
+            })
+            .ok()
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if self.wake_event != 0 {
+            unsafe { CloseHandle(self.wake_event as *mut c_void) };
+            self.wake_event = 0;
+        }
+        if self.mutex_handle != 0 {
+            unsafe { CloseHandle(self.mutex_handle as *mut c_void) };
+            self.mutex_handle = 0;
+        }
+    }
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn MoveFileW(from: *const u16, to: *const u16) -> i32;
+    fn CreateMutexW(
+        security_attributes: *const c_void,
+        initial_owner: i32,
+        name: *const u16,
+    ) -> *mut c_void;
+    fn CreateEventW(
+        security_attributes: *const c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> *mut c_void;
+    fn OpenEventW(desired_access: u32, inherit_handle: i32, name: *const u16) -> *mut c_void;
+    fn SetEvent(handle: *mut c_void) -> i32;
+    fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+    fn GetLastError() -> u32;
 }
 
 #[link(name = "user32")]
@@ -249,4 +438,22 @@ unsafe extern "system" {
     fn GetWindowThreadProcessId(window: *mut c_void, process: *mut u32) -> u32;
     fn IsWindowVisible(window: *mut c_void) -> i32;
     fn SetForegroundWindow(window: *mut c_void) -> i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_registered_exe;
+
+    #[test]
+    fn extracts_quoted_and_unquoted_protocol_exe_paths() {
+        assert_eq!(
+            extract_registered_exe(r#""C:\Program Files\Wikra\wikra.exe" "%1""#).as_deref(),
+            Some(r"C:\Program Files\Wikra\wikra.exe")
+        );
+        assert_eq!(
+            extract_registered_exe(r"D:\Tools\wikra.exe %1").as_deref(),
+            Some(r"D:\Tools\wikra.exe")
+        );
+        assert_eq!(extract_registered_exe("   "), None);
+    }
 }

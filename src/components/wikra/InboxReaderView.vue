@@ -25,6 +25,7 @@ const emit = defineEmits<{
   toggleParagraph: [paragraphId: string]
   compile: [mode: 'excerpt' | 'full' | 'archive']
   completeStub: [pastedBody: string]
+  editRaw: [rawPath: string]
 }>()
 
 const captureInput = ref('')
@@ -127,6 +128,13 @@ function submitStub() {
               :class="{ primary: readMode === 'highlights' }"
               @click="emit('update:readMode', 'highlights')"
             >已标重点 ({{ allHighlighted.length }})</button>
+            <button
+              v-if="item.rawPath"
+              type="button"
+              class="btn sm"
+              title="打开 Markdown 编辑器修改本地剪藏原文"
+              @click="emit('editRaw', item.rawPath)"
+            >编辑原文</button>
           </template>
           <button
             type="button"

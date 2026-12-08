@@ -21,6 +21,7 @@ import VaultOverviewView from '../components/wikra/VaultOverviewView.vue'
 import WikiDocumentView from '../components/wikra/WikiDocumentView.vue'
 import type {
   ChangesetItem,
+  CompileSummary,
   ConflictItem,
   ConflictStatus,
   DocCitation,
@@ -40,6 +41,8 @@ import type {
   OpenedWorkspace,
   OrganizeOverview,
   OverviewCard,
+  PendingClipOpen,
+  PendingClipperPair,
   ThemeName,
   VaultConfigState,
   VaultConfigStatus,
@@ -88,6 +91,8 @@ const settings = ref<AppSettings>({
   allowNoteFulltextToModel: true,
   quietOrganize: true,
   bufferSeconds: 60,
+  clipperEnabled: true,
+  clipperPort: 39812,
 })
 
 const workspace = ref<{
@@ -183,6 +188,12 @@ const evidenceByPage = ref<Record<string, DocCitation | null>>({})
 const evidenceRawDoc = ref<DocumentDetail | null>(null)
 const evidenceLoading = ref(false)
 const reorganizingRaw = ref(false)
+const promotingRaw = ref(false)
+const rawDocViewRef = ref<InstanceType<typeof RawDocumentView> | null>(null)
+const wikiDocViewRef = ref<InstanceType<typeof WikiDocumentView> | null>(null)
+const pendingClipperPair = ref<PendingClipperPair | null>(null)
+const decidingClipperPair = ref(false)
+const isImeComposing = ref(false)
 
 const inboxItems = ref<InboxItemSummary[]>([])
 const inboxLoading = ref(false)
@@ -198,6 +209,8 @@ const organizeOverview = ref<OrganizeOverview | null>(null)
 const organizeLoading = ref(false)
 const organizeError = ref<UiError | null>(null)
 const bufferSecondsLeft = ref(0)
+const bufferOrganizing = ref(false)
+const bufferError = ref<string | null>(null)
 const bufferBusy = ref(false)
 const revertingId = ref('')
 const resolvingConflict = ref(false)
@@ -385,12 +398,17 @@ const memoryStatusLabel = computed(() =>
 // ============================================================================
 // Toast & Helpers
 // ============================================================================
-function showToast(message: string, actions?: { label: string; onClick: () => void }[]) {
+function showToast(
+  message: string,
+  actions?: { label: string; onClick: () => void }[],
+  durationMs?: number,
+) {
   const id = nextToastId++
   toasts.value = [...toasts.value, { id, message, actions }]
+  const ttl = durationMs ?? (actions?.length ? 5200 : 2800)
   window.setTimeout(() => {
     toasts.value = toasts.value.filter((t) => t.id !== id)
-  }, actions?.length ? 4600 : 2800)
+  }, ttl)
 }
 
 function runToastAction(toastId: number, fn: () => void) {
@@ -746,6 +764,9 @@ function applyWorkspace(opened: OpenedWorkspace) {
   lintFilterPagePath.value = null
   rollbackFeedbackByCs.value = {}
   revertBlockedByCs.value = {}
+  bufferOrganizing.value = false
+  bufferError.value = null
+  toasts.value = []
 
   if (opened.recovered.length > 0) {
     showToast(`已自动恢复 ${opened.recovered.length} 条未完成随手记`)
@@ -765,6 +786,16 @@ async function refreshAllData(session: string, openInitialDoc = false) {
   ])
   // Background L1 structure lint cache so overview health & wiki badge appear without blocking open.
   void refreshLintReport(true)
+  if (desktopWindow && workspace.value?.session === session) {
+    try {
+      const pendingClip = await api.takePendingClipOpen(session)
+      if (pendingClip && workspace.value?.session === session) {
+        handleIncomingClip(pendingClip)
+      }
+    } catch {
+      // Non-fatal: pending clip check can fail if clipper is disabled or session changed.
+    }
+  }
 }
 
 async function refreshWikraOverview(fromBackground = false) {
@@ -936,6 +967,10 @@ async function loadInboxDetail(id: string) {
     const detail = await api.getInboxItem(session, id)
     if (seq === inboxRequestSeq && workspace.value?.session === session) {
       activeInbox.value = detail
+      const tabId = `inbox:${id}`
+      openDocTabs.value = openDocTabs.value.map((t) =>
+        t.id === tabId && detail.title ? { ...t, label: detail.title } : t,
+      )
     }
   } catch (err) {
     if (seq === inboxRequestSeq) inboxError.value = parseAppError(err)
@@ -956,6 +991,8 @@ async function refreshOrganizeOverview(fromBackground = false) {
     if (workspace.value?.session !== session) return
     organizeOverview.value = ov
     bufferSecondsLeft.value = ov.bufferSecondsLeft
+    bufferOrganizing.value = Boolean(ov.bufferOrganizing)
+    bufferError.value = ov.bufferError ?? null
     syncBufferTimer()
   } catch (err) {
     if (!fromBackground && workspace.value?.session === session) {
@@ -1025,16 +1062,191 @@ async function openWikiPage(path: string) {
   openDocTab({ id: `page:${path}`, kind: 'page', ref: path, label })
 }
 
-async function openRawFile(path: string) {
-  const summary = libraryTree.value.rawFiles.find((r) => r.path === path)
-  const rawTitle = summary?.title || path.split('/').pop()?.replace(/\.md$/i, '') || path
-  openDocTab({ id: `raw:${path}`, kind: 'raw', ref: path, label: `原文：${rawTitle.slice(0, 14)}` })
+async function openRawFile(path: string, initialMode?: 'preview' | 'source') {
+  const physicalPath = path.split('#')[0] || path
+  if (initialMode) {
+    editorMode.value = initialMode
+  }
+  const summary = libraryTree.value.rawFiles.find((r) => r.path === physicalPath)
+  const rawTitle = summary?.title || physicalPath.split('/').pop()?.replace(/\.md$/i, '') || physicalPath
+  openDocTab({ id: `raw:${physicalPath}`, kind: 'raw', ref: physicalPath, label: `原文：${rawTitle.slice(0, 14)}` })
 }
 
-function openInboxItem(id: string) {
+function openInboxItem(id: string, fallbackTitle?: string) {
   const item = inboxItems.value.find((i) => i.id === id)
-  const label = item?.title || '收件箱文章'
+  const label = item?.title || fallbackTitle || '收件箱文章'
   openDocTab({ id: `inbox:${id}`, kind: 'inbox', ref: id, label })
+}
+
+function formatPairCode(code: string): string {
+  const digits = code.replace(/\D+/g, '')
+  return digits.length === 6 ? `${digits.slice(0, 3)} · ${digits.slice(3)}` : code
+}
+
+async function decideClipperPair(allow: boolean) {
+  const pending = pendingClipperPair.value
+  if (!pending || decidingClipperPair.value) return
+  decidingClipperPair.value = true
+  try {
+    const applied = await api.decideClipperPairing(pending.pairId, allow)
+    pendingClipperPair.value = null
+    if (!applied) {
+      showToast('该配对验证码已过期，请在浏览器扩展中重新点击连接')
+      return
+    }
+    showToast(allow ? '已允许浏览器剪藏扩展连接 Wikra' : '已拒绝本次浏览器扩展配对请求')
+  } catch (err) {
+    showToast(parseAppError(err).safeMessage)
+  } finally {
+    decidingClipperPair.value = false
+  }
+}
+
+function hasUnsavedOrComposingEditor(): boolean {
+  return dirtyEditorState.value.dirty || isImeComposing.value
+}
+
+async function saveActiveEditorIfNeeded(): Promise<boolean> {
+  if (isImeComposing.value) {
+    showToast('检测到你正在输入法组词，请完成当前输入后再切换')
+    return false
+  }
+  let saved = true
+  if (currentViewMode.value === 'raw' && rawDocViewRef.value) {
+    saved = await rawDocViewRef.value.ensureSaved()
+  } else if (currentViewMode.value === 'library' && wikiDocViewRef.value) {
+    saved = await wikiDocViewRef.value.ensureSaved()
+  }
+  if (!saved) {
+    showToast('当前文档保存未完成，请先处理编辑器内的提示后再查看剪藏')
+  }
+  return saved
+}
+
+async function saveDirtyEditorAndOpenClip(
+  originSession: string,
+  inboxId: string,
+  fallbackTitle?: string,
+) {
+  if (!(await saveActiveEditorIfNeeded())) return
+  if (workspace.value?.session !== originSession) return
+  openInboxItem(inboxId, fallbackTitle)
+}
+
+async function saveDirtyEditorAndOpenRaw(originSession: string, rawPath: string) {
+  if (hasUnsavedOrComposingEditor()) {
+    if (!(await saveActiveEditorIfNeeded())) return
+    if (workspace.value?.session !== originSession) return
+  }
+  await openRawFile(rawPath, 'source')
+}
+
+function handleIncomingClip(clip: PendingClipOpen) {
+  const originSession = workspace.value?.session
+  if (!originSession) return
+  void refreshInboxList()
+  void refreshLibraryTree(false)
+  void refreshWikraOverview(true)
+  const displayTitle = clip.title || '网页剪藏'
+
+  if (clip.silent || clip.focusDeferredReason === 'capture_active') {
+    const prefix = clip.focusDeferredReason === 'capture_active'
+      ? `已后台剪藏《${displayTitle}》（保留当前速记窗口）`
+      : `已静默剪藏《${displayTitle}》到收件箱`
+    showToast(
+      prefix,
+      [{
+        label: '打开查看',
+        onClick: () => {
+          if (workspace.value?.session === originSession) {
+            if (hasUnsavedOrComposingEditor()) {
+              void saveDirtyEditorAndOpenClip(originSession, clip.inboxId, clip.title)
+            } else {
+              openInboxItem(clip.inboxId, clip.title)
+            }
+          }
+        },
+      }],
+      7000,
+    )
+    return
+  }
+
+  if (hasUnsavedOrComposingEditor()) {
+    showToast(
+      `已后台剪藏《${displayTitle}》（已保留你当前未保存的编辑）`,
+      [
+        {
+          label: '保存并打开剪藏',
+          onClick: () => {
+            if (workspace.value?.session === originSession) {
+              void saveDirtyEditorAndOpenClip(originSession, clip.inboxId, clip.title)
+            }
+          },
+        },
+        { label: '稍后再看', onClick: () => {} },
+      ],
+      9000,
+    )
+    return
+  }
+
+  openInboxItem(clip.inboxId, clip.title)
+  const dupSuffix = clip.previousClipDate
+    ? `（此前 ${clip.previousClipDate} 曾剪藏过，已保留新快照）`
+    : ''
+  const baseText = clip.stubCompleted
+    ? `已为待补全链接补全正文：${clip.rawPath || displayTitle}`
+    : clip.rawPath
+      ? `已从浏览器剪藏至 ${clip.rawPath}${dupSuffix}`
+      : `已打开剪藏《${displayTitle}》${dupSuffix}`
+  const actions: { label: string; onClick: () => void }[] = []
+  if (clip.rawPath) {
+    actions.push({
+      label: '编辑原文',
+      onClick: () => {
+        if (workspace.value?.session === originSession) {
+          void saveDirtyEditorAndOpenRaw(originSession, clip.rawPath)
+        }
+      },
+    })
+    actions.push({
+      label: '在文件夹中显示',
+      onClick: () => {
+        if (workspace.value?.session === originSession) {
+          void api.openWorkspaceFile(originSession, clip.rawPath, 'reveal').catch((err) => {
+            showToast(parseAppError(err).safeMessage)
+          })
+        }
+      },
+    })
+  }
+  showToast(baseText, actions, 7200)
+}
+
+function handleClipFocus(inboxId: string) {
+  if (!inboxId || !workspace.value) return
+  const originSession = workspace.value.session
+  void refreshInboxList()
+  if (hasUnsavedOrComposingEditor()) {
+    showToast(
+      '浏览器请求定位到已剪藏的文章（已保留你当前未保存的编辑）',
+      [
+        {
+          label: '保存并打开',
+          onClick: () => {
+            if (workspace.value?.session === originSession) {
+              void saveDirtyEditorAndOpenClip(originSession, inboxId)
+            }
+          },
+        },
+        { label: '稍后再看', onClick: () => {} },
+      ],
+      8000,
+    )
+    return
+  }
+  openInboxItem(inboxId)
 }
 
 function openConflictReview(conflictId?: string) {
@@ -1136,6 +1348,10 @@ function handleDocumentSaved(updated: DocumentDetail) {
   activeDoc.value = updated
   externalChangedPaths.value = { ...externalChangedPaths.value, [updated.path]: false }
   void refreshLibraryTree()
+  void refreshInboxList()
+  if (activeInbox.value?.rawPath === updated.path) {
+    void loadInboxDetail(activeInbox.value.id)
+  }
   void refreshLintReport(true)
   void refreshWikraOverview(true)
   showToast('已保存修改至本地 Markdown 文件')
@@ -1307,25 +1523,98 @@ async function handleOpenExternalUrl(url: string) {
   }
 }
 
-async function handleReorganizeRaw(path: string) {
+async function ensureRawDraftSaved(locator: string): Promise<boolean> {
+  const physicalPath = locator.split('#')[0] || locator
+  if (dirtyEditorState.value.dirty && dirtyEditorState.value.path === physicalPath) {
+    if (rawDocViewRef.value) {
+      return rawDocViewRef.value.ensureSaved()
+    }
+    showToast('当前原文有未保存修改，请先按 Ctrl+S 保存后再执行此操作', undefined, 5000)
+    return false
+  }
+  return true
+}
+
+async function handleReorganizeRaw(path: string, force = false) {
   const session = workspace.value?.session
   if (!session || reorganizingRaw.value) return
+  if (!(await ensureRawDraftSaved(path))) return
   reorganizingRaw.value = true
   try {
-    const summary = await api.reorganizeRawDocument(session, path)
+    const summary = await api.reorganizeRawDocument(session, path, force)
+    if (workspace.value?.session !== session) return
     await Promise.all([refreshLibraryTree(false), refreshOrganizeOverview(true), refreshWikraOverview(true)])
     void refreshLintReport(true)
-    if (activeDoc.value?.path === path) {
-      void loadDocument(path, true)
+    const physicalPath = path.split('#')[0] || path
+    if (activeDoc.value?.path === physicalPath) {
+      void loadDocument(physicalPath, true)
+    }
+    if (summary.noop) {
+      const reason = summary.summary || 'AI 认为本条内容暂无需沉淀为长期知识页，已跳过写入'
+      const targetLocator = summary.sourcePaths?.[0] || path
+      const actions: { label: string; onClick: () => void }[] = []
+      if (!force) {
+        actions.push({
+          label: '强制按笔记整理',
+          onClick: () => {
+            if (workspace.value?.session === session) void handleReorganizeRaw(targetLocator, true)
+          },
+        })
+      }
+      actions.push({
+        label: '直接存为知识页',
+        onClick: () => {
+          if (workspace.value?.session === session) void handlePromoteRawToWiki(targetLocator)
+        },
+      })
+      actions.push({ label: '查看记录', onClick: () => switchWorkspace('organize') })
+      showToast(`AI 暂未写入：${reason}`, actions, 9000)
+      return
     }
     const parts: string[] = []
     if (summary.applied > 0) parts.push(`已更新 ${summary.applied} 处`)
     if (summary.pending > 0) parts.push(`${summary.pending} 处待确认`)
-    showToast(parts.length ? `重新整理完成：${parts.join('，')}` : '已完成重新整理')
+    showToast(
+      parts.length ? `${force ? '强制整理' : '整理'}完成：${parts.join('，')}` : '已完成整理',
+      [
+        { label: '查看改动', onClick: () => switchWorkspace('organize') },
+        ...(summary.changesetId
+          ? [{
+              label: '撤销',
+              onClick: () => {
+                if (workspace.value?.session === session) void handleRevertChangeset(summary.changesetId)
+              },
+            }]
+          : []),
+      ],
+    )
   } catch (err) {
-    showToast(parseAppError(err).safeMessage)
+    showToast(parseAppError(err).safeMessage, undefined, 7000)
   } finally {
     reorganizingRaw.value = false
+  }
+}
+
+async function handlePromoteRawToWiki(path: string) {
+  const session = workspace.value?.session
+  if (!session || promotingRaw.value) return
+  if (!(await ensureRawDraftSaved(path))) return
+  promotingRaw.value = true
+  try {
+    const created = await api.promoteRawToWiki(session, path)
+    if (workspace.value?.session !== session) return
+    await Promise.all([refreshLibraryTree(false), refreshOrganizeOverview(true), refreshWikraOverview(true)])
+    void refreshLintReport(true)
+    editorMode.value = 'source'
+    openDocTab({ id: `page:${created.path}`, kind: 'page', ref: created.path, label: created.title })
+    activeDoc.value = created
+    showToast(`已存为知识页：《${created.title}》`, [
+      { label: '查看记录', onClick: () => switchWorkspace('organize') },
+    ])
+  } catch (err) {
+    showToast(parseAppError(err).safeMessage, undefined, 7000)
+  } finally {
+    promotingRaw.value = false
   }
 }
 
@@ -1387,12 +1676,31 @@ async function handleCompileInbox(mode: 'excerpt' | 'full' | 'archive') {
       showToast('已存档，原文仍保留在知识库「原文」中可随时阅读')
     } else if (updated.compileSummary) {
       const s = updated.compileSummary
-      const parts = [`已写入 ${s.applied} 处`]
-      if (s.pending > 0) parts.push(`${s.pending} 处等待你确认`)
-      if (s.remainingParagraphs > 0) parts.push(`剩余 ${s.remainingParagraphs} 段可继续提炼`)
-      showToast(`已完成提炼：${parts.join('，')}`, [
-        { label: '查看整理记录', onClick: () => switchWorkspace('organize') },
-      ])
+      if (s.noop) {
+        const reason = s.summary || 'AI 认为所选内容暂无需写入知识页'
+        showToast(
+          `AI 暂未写入：${reason}`,
+          [
+            ...(updated.rawPath
+              ? [{
+                  label: '直接存为知识页',
+                  onClick: () => {
+                    if (workspace.value?.session === session) void handlePromoteRawToWiki(updated.rawPath)
+                  },
+                }]
+              : []),
+            { label: '查看整理记录', onClick: () => switchWorkspace('organize') },
+          ],
+          8500,
+        )
+      } else {
+        const parts = [`已写入 ${s.applied} 处`]
+        if (s.pending > 0) parts.push(`${s.pending} 处等待你确认`)
+        if (s.remainingParagraphs > 0) parts.push(`剩余 ${s.remainingParagraphs} 段可继续提炼`)
+        showToast(`已完成提炼：${parts.join('，')}`, [
+          { label: '查看整理记录', onClick: () => switchWorkspace('organize') },
+        ])
+      }
     } else {
       showToast('已完成提炼并更新知识库', [
         { label: '查看整理记录', onClick: () => switchWorkspace('organize') },
@@ -1434,6 +1742,8 @@ async function handleCancelBufferItem(itemId: string) {
     const ov = await api.cancelBufferItem(session, itemId)
     organizeOverview.value = ov
     bufferSecondsLeft.value = ov.bufferSecondsLeft
+    bufferOrganizing.value = Boolean(ov.bufferOrganizing)
+    bufferError.value = ov.bufferError ?? null
     syncBufferTimer()
     showToast('已移出本次整理队列（本地原文保留）')
   } catch (err) {
@@ -1451,6 +1761,8 @@ async function handleFlushBufferNow() {
     const ov = await api.flushBufferNow(session)
     organizeOverview.value = ov
     bufferSecondsLeft.value = ov.bufferSecondsLeft
+    bufferOrganizing.value = Boolean(ov.bufferOrganizing)
+    bufferError.value = ov.bufferError ?? null
     syncBufferTimer()
     bufferModalOpen.value = false
     showToast('已开始整理这些笔记')
@@ -1751,12 +2063,18 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     || vaultMappingOpen.value
     || metadataBackfillOpen.value
     || wikilinkDisambig.value
+    || pendingClipperPair.value
   ) return
   if (e.ctrlKey && e.key.toLowerCase() === 'k') {
     e.preventDefault()
     searchInputEl.value?.focus()
     if (searchQuery.value.trim()) searchOpen.value = true
-  } else if (e.ctrlKey && e.key.toLowerCase() === 'e' && currentViewMode.value === 'library' && activeDoc.value) {
+  } else if (
+    e.ctrlKey
+    && e.key.toLowerCase() === 'e'
+    && (currentViewMode.value === 'library' || currentViewMode.value === 'raw')
+    && activeDoc.value
+  ) {
     e.preventDefault()
     editorMode.value = editorMode.value === 'preview' ? 'source' : 'preview'
   } else if (e.ctrlKey && e.key.toLowerCase() === 'j' && workspace.value) {
@@ -1780,6 +2098,14 @@ function handleClickOutsideSearch(e: MouseEvent) {
   }
 }
 
+function handleCompositionStart() {
+  isImeComposing.value = true
+}
+
+function handleCompositionEnd() {
+  isImeComposing.value = false
+}
+
 // ============================================================================
 // Lifecycle & Backend Event Listeners (Focus-Safe!)
 // ============================================================================
@@ -1787,6 +2113,8 @@ onMounted(async () => {
   window.addEventListener('keydown', handleGlobalKeydown)
   window.addEventListener('resize', handleResize)
   window.addEventListener('mousedown', handleClickOutsideSearch)
+  window.addEventListener('compositionstart', handleCompositionStart, true)
+  window.addEventListener('compositionend', handleCompositionEnd, true)
 
   await loadAppSettings()
 
@@ -1797,26 +2125,81 @@ onMounted(async () => {
         void refreshOrganizeOverview(true)
         void refreshWikraOverview(true)
       }))
-      trackUnlisten(await desktopWindow.listen<{ bufferSecondsLeft?: number }>('wikra-buffer-updated', ({ payload }) => {
+      trackUnlisten(await desktopWindow.listen<{
+        bufferSecondsLeft?: number
+        bufferOrganizing?: boolean
+        bufferError?: string | null
+      }>('wikra-buffer-updated', ({ payload }) => {
         if (typeof payload?.bufferSecondsLeft === 'number') {
           bufferSecondsLeft.value = payload.bufferSecondsLeft
           syncBufferTimer()
+        }
+        if (typeof payload?.bufferOrganizing === 'boolean') {
+          bufferOrganizing.value = payload.bufferOrganizing
+        }
+        if (payload && 'bufferError' in payload) {
+          bufferError.value = payload.bufferError ?? null
         }
         void refreshOrganizeOverview(true)
         void refreshLibraryTree()
         void refreshWikraOverview(true)
       }))
-      trackUnlisten(await desktopWindow.listen<{ summary?: string; changesetId?: string }>('wikra-organize-finished', ({ payload }) => {
+      trackUnlisten(await desktopWindow.listen<{
+        manual?: boolean
+        error?: boolean
+        summary?: string | null
+        changesetId?: string
+        compileSummary?: CompileSummary | null
+      }>('wikra-organize-finished', ({ payload }) => {
         void refreshOrganizeOverview(true)
         void refreshLibraryTree()
         void refreshLintReport(true)
         void refreshWikraOverview(true)
         if (activeDoc.value) void loadDocument(activeDoc.value.path, true)
+        if (payload?.manual) return
+        if (payload?.error) {
+          const msg = payload.summary || '请检查模型或网络配置后重试'
+          showToast(
+            `整理未能完成：${msg}`,
+            [{ label: '去整理页查看', onClick: () => switchWorkspace('organize') }],
+            8000,
+          )
+          return
+        }
+        if (payload?.compileSummary?.noop) {
+          const originSession = workspace.value?.session
+          const srcPath = payload.compileSummary.sourcePaths?.[0]
+          const reason = payload.compileSummary.summary || payload.summary || 'AI 认为本条暂无需沉淀为长期知识页'
+          const actions: { label: string; onClick: () => void }[] = []
+          if (srcPath && originSession) {
+            actions.push({
+              label: '强制整理',
+              onClick: () => {
+                if (workspace.value?.session === originSession) void handleReorganizeRaw(srcPath, true)
+              },
+            })
+            actions.push({
+              label: '存为知识页',
+              onClick: () => {
+                if (workspace.value?.session === originSession) void handlePromoteRawToWiki(srcPath)
+              },
+            })
+          }
+          actions.push({ label: '查看记录', onClick: () => switchWorkspace('organize') })
+          showToast(`AI 暂未写入：${reason}`, actions, 9000)
+          return
+        }
         if (payload?.summary) {
+          const originSession = workspace.value?.session
           showToast(payload.summary, [
             { label: '查看改动', onClick: () => switchWorkspace('organize') },
-            ...(payload.changesetId
-              ? [{ label: '撤销', onClick: () => void handleRevertChangeset(payload.changesetId!) }]
+            ...(payload.changesetId && originSession
+              ? [{
+                  label: '撤销',
+                  onClick: () => {
+                    if (workspace.value?.session === originSession) void handleRevertChangeset(payload.changesetId!)
+                  },
+                }]
               : []),
           ])
         }
@@ -1833,9 +2216,30 @@ onMounted(async () => {
         void refreshWikraOverview(true)
         if (activeDoc.value) void loadDocument(activeDoc.value.path, true)
       }))
+      trackUnlisten(await desktopWindow.listen<PendingClipperPair>('wikra-clipper-pair-requested', ({ payload }) => {
+        if (payload?.pairId && payload?.code) {
+          pendingClipperPair.value = payload
+        }
+      }))
+      trackUnlisten(await desktopWindow.listen<PendingClipOpen>('wikra-clip-received', ({ payload }) => {
+        if (!payload?.inboxId) return
+        const currentRoot = workspace.value?.root
+        if (currentRoot && payload.vaultRoot && currentRoot.toLowerCase() !== payload.vaultRoot.toLowerCase()) {
+          return
+        }
+        handleIncomingClip(payload)
+      }))
+      trackUnlisten(await desktopWindow.listen<{ inboxId?: string }>('wikra-clip-focus', ({ payload }) => {
+        if (payload?.inboxId) {
+          handleClipFocus(payload.inboxId)
+        }
+      }))
       trackUnlisten(await desktopWindow.onResized(() => { void syncMaximized() }))
       void syncMaximized()
       void updateHotkey()
+      void api.getPendingClipperPair().then((pending) => {
+        if (pending && !disposed) pendingClipperPair.value = pending
+      }).catch(() => {})
     }
 
     const opened = await api.resumeWorkspace()
@@ -1854,6 +2258,8 @@ onUnmounted(() => {
   window.removeEventListener('keydown', handleGlobalKeydown)
   window.removeEventListener('resize', handleResize)
   window.removeEventListener('mousedown', handleClickOutsideSearch)
+  window.removeEventListener('compositionstart', handleCompositionStart, true)
+  window.removeEventListener('compositionend', handleCompositionEnd, true)
   window.clearTimeout(searchDebounce)
   if (bufferTickTimer) window.clearInterval(bufferTickTimer)
   for (const fn of unlisteners.splice(0)) fn()
@@ -2248,6 +2654,10 @@ onUnmounted(() => {
             :loading="organizeLoading"
             :error="organizeError"
             :buffer-seconds-left="bufferSecondsLeft"
+            :buffer-organizing="bufferOrganizing"
+            :buffer-error="bufferError"
+            :reorganizing-raw="reorganizingRaw"
+            :promoting-raw="promotingRaw"
             :reverting-id="revertingId"
             :lint-report="lintReport"
             :lint-loading="lintLoading"
@@ -2264,6 +2674,9 @@ onUnmounted(() => {
             @open-capture="openQuickCapture"
             @open-conflict="openConflictReview"
             @open-wiki="openWikiPage"
+            @open-raw="openRawFile"
+            @force-reorganize-raw="handleReorganizeRaw($event, true)"
+            @promote-raw-to-wiki="handlePromoteRawToWiki"
             @open-buffer-queue="bufferModalOpen = true"
             @flush-buffer="handleFlushBufferNow"
             @revert-changeset="handleRevertChangeset"
@@ -2303,10 +2716,13 @@ onUnmounted(() => {
             @toggle-paragraph="handleToggleInboxParagraph"
             @compile="handleCompileInbox"
             @complete-stub="handleCompleteStub"
+            @edit-raw="openRawFile($event, 'source')"
           />
 
           <RawDocumentView
             v-else-if="currentViewMode === 'raw'"
+            ref="rawDocViewRef"
+            v-model:editor-mode="editorMode"
             :session="workspace.session"
             :doc="activeDoc"
             :loading="docLoading"
@@ -2314,15 +2730,24 @@ onUnmounted(() => {
             :doc-width="settings.docWidth"
             :wiki-title-map="wikiTitleMap"
             :organizing="reorganizingRaw"
+            :promoting="promotingRaw"
+            :external-changed="Boolean(activeDoc && externalChangedPaths[activeDoc.path])"
+            :wikilink-candidates="wikilinkCandidates"
             @toggle-width="toggleDocWidth"
             @open-external-url="handleOpenExternalUrl"
             @open-wiki="openWikiPage"
             @open-wikilink="handleOpenWikilink"
             @reorganize="handleReorganizeRaw"
+            @promote-to-wiki="handlePromoteRawToWiki"
+            @document-saved="handleDocumentSaved"
+            @reload-doc="loadDocument($event, false)"
+            @dismiss-external="activeDoc && (externalChangedPaths = { ...externalChangedPaths, [activeDoc.path]: false })"
+            @dirty-change="dirtyEditorState = $event"
           />
 
           <WikiDocumentView
             v-else
+            ref="wikiDocViewRef"
             v-model:editor-mode="editorMode"
             :session="workspace.session"
             :doc="activeDoc"
@@ -2408,7 +2833,19 @@ onUnmounted(() => {
       </div>
 
       <div class="status-group">
-        <span v-if="bufferSecondsLeft > 0 || (organizeOverview?.bufferQueue.length || 0) > 0" class="status-slot-buffer">
+        <span v-if="bufferOrganizing" class="status-slot-buffer">
+          <span>正在整理（{{ organizeOverview?.bufferQueue.length || 1 }} 条）…</span>
+        </span>
+        <span v-else-if="bufferError" class="status-slot-buffer" style="color:var(--error);">
+          <span :title="bufferError">上次整理失败</span>
+          <button
+            type="button"
+            class="btn quiet xs"
+            style="color:var(--error);"
+            @click="switchWorkspace('organize')"
+          >查看 / 重试</button>
+        </span>
+        <span v-else-if="bufferSecondsLeft > 0 || (organizeOverview?.bufferQueue.length || 0) > 0" class="status-slot-buffer">
           <span>
             待整理（{{ organizeOverview?.bufferQueue.length || 1 }} 条）
             <template v-if="bufferSecondsLeft > 0">
@@ -2493,6 +2930,8 @@ onUnmounted(() => {
       :items="organizeOverview?.bufferQueue || []"
       :seconds-left="bufferSecondsLeft"
       :busy="bufferBusy"
+      :organizing="bufferOrganizing"
+      :buffer-error="bufferError"
       @close="bufferModalOpen = false"
       @cancel-item="handleCancelBufferItem"
       @flush-now="handleFlushBufferNow"
@@ -2536,6 +2975,53 @@ onUnmounted(() => {
               <span style="flex:none;">{{ shortDate(m.updatedAt) }}</span>
             </div>
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Web Clipper Pairing Verification Modal -->
+    <div
+      v-if="pendingClipperPair"
+      class="overlay-layer"
+      role="dialog"
+      aria-modal="true"
+      aria-label="允许浏览器扩展连接 Wikra"
+    >
+      <div class="modal-window compact">
+        <div class="hud-head">
+          <strong style="font-size:14px;">允许浏览器扩展连接 Wikra？</strong>
+          <button
+            type="button"
+            class="icon-btn"
+            aria-label="拒绝配对"
+            :disabled="decidingClipperPair"
+            @click="decideClipperPair(false)"
+          >&times;</button>
+        </div>
+        <div class="modal-body" style="gap:12px;padding:16px 18px;">
+          <p class="hint" style="color:var(--text-secondary);line-height:1.6;">
+            来自「<strong>{{ pendingClipperPair.clientName }}</strong>」的本地连接请求。请核对浏览器扩展弹窗上显示的 6 位验证码是否与下方一致：
+          </p>
+          <div class="clipper-code-box mono" aria-label="配对验证码">
+            {{ formatPairCode(pendingClipperPair.code) }}
+          </div>
+          <div class="notice" style="font-size:12px;line-height:1.6;">
+            权限范围最小化：扩展仅可将你主动点击的网页剪藏写入当前知识库原文区，无法读取你的笔记、删除文件或触发模型消耗。
+          </div>
+        </div>
+        <div class="hud-foot">
+          <button
+            type="button"
+            class="btn sm quiet"
+            :disabled="decidingClipperPair"
+            @click="decideClipperPair(false)"
+          >拒绝</button>
+          <button
+            type="button"
+            class="btn sm primary"
+            :disabled="decidingClipperPair"
+            @click="decideClipperPair(true)"
+          >{{ decidingClipperPair ? '处理中…' : '核对一致，允许连接' }}</button>
         </div>
       </div>
     </div>

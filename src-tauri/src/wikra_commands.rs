@@ -10,7 +10,8 @@ use crate::storage::{Storage, StorageError};
 mod buffer_worker;
 
 pub(crate) use buffer_worker::{
-    init_buffer_worker, stop_buffer_worker, wake_active_buffer, wake_buffer,
+    buffer_runtime_status, clear_buffer_error_if_empty, init_buffer_worker, stop_buffer_worker,
+    wake_active_buffer, wake_buffer,
 };
 
 type CommandResult<T> = Result<T, AppError>;
@@ -131,10 +132,35 @@ pub(crate) async fn save_markdown_document(
     expected_hash: String,
     body: String,
 ) -> CommandResult<DocumentDetailDto> {
-    let key = with_workspace(window.clone(), session.clone(), move |storage| {
-        Ok(storage.save_markdown_document(&relative_path, &expected_hash, &body)?)
+    let app = window.app_handle().clone();
+    let prefs = crate::settings::settings_path(&app)
+        .and_then(|path| crate::settings::read(&path))
+        .unwrap_or_default();
+    let (key, wake) = with_workspace(window.clone(), session.clone(), move |storage| {
+        let (key, changed_notes) =
+            storage.save_markdown_document_with_notes(&relative_path, &expected_hash, &body)?;
+        let mut wake = false;
+        if !changed_notes.is_empty() && prefs.auto_sync_memory {
+            let memory = crate::m2_commands::memory_config(storage)
+                .ok()
+                .flatten()
+                .filter(|config| {
+                    config.enabled && (config.sync_resources || config.commit_memories)
+                });
+            if let Some(memory) = memory {
+                for note_id in &changed_notes {
+                    if storage.enqueue_note_jobs(note_id, Some(&memory), true)? {
+                        wake = true;
+                    }
+                }
+            }
+        }
+        Ok((key, wake))
     })
     .await?;
+    if wake {
+        crate::m2_commands::wake_organize_worker(&app);
+    }
     read_document_detail(window, session, key).await
 }
 
@@ -257,7 +283,7 @@ pub(crate) async fn compile_inbox_item(
         return read_workspace(window, session, move |storage| Ok(storage.inbox_item(&id)?)).await;
     };
     let (item, alias, output) = blocking(move || {
-        let output = model.compile(context, &item.sources)?;
+        let output = model.compile(context, &item.sources, false)?;
         Ok((item, model.alias, output))
     })
     .await?;
@@ -272,7 +298,9 @@ pub(crate) async fn reorganize_raw_document(
     window: WebviewWindow,
     session: String,
     relative_path: String,
+    force: Option<bool>,
 ) -> CommandResult<CompileSummaryDto> {
+    let force = force.unwrap_or(false);
     let app = window.app_handle().clone();
     let preferences = crate::settings::settings_path(&app)
         .and_then(|path| crate::settings::read(&path))
@@ -298,12 +326,12 @@ pub(crate) async fn reorganize_raw_document(
         })
         .await?;
     let (source, alias, output) = blocking(move || {
-        let output = model.compile(context, std::slice::from_ref(&source))?;
+        let output = model.compile(context, std::slice::from_ref(&source), force)?;
         Ok((source, model.alias, output))
     })
     .await?;
     let (changeset, summary) = with_workspace(window, session, move |storage| {
-        Ok(storage.apply_raw_compilation(&source, &alias, output)?)
+        Ok(storage.apply_raw_compilation(&source, &alias, output, force)?)
     })
     .await?;
     let _ = app.emit_to(
@@ -313,10 +341,25 @@ pub(crate) async fn reorganize_raw_document(
             "changesetId": changeset.id,
             "compileSummary": summary,
             "quietOrganize": preferences.quiet_organize,
-            "summary": (!preferences.quiet_organize).then_some(changeset.summary),
+            "manual": true,
+            "summary": None::<String>,
         }),
     );
     Ok(summary)
+}
+
+#[tauri::command]
+pub(crate) async fn promote_raw_to_wiki(
+    window: WebviewWindow,
+    session: String,
+    relative_path: String,
+    title: Option<String>,
+) -> CommandResult<DocumentDetailDto> {
+    let key = with_workspace(window.clone(), session.clone(), move |storage| {
+        Ok(storage.promote_raw_to_wiki(&relative_path, title.as_deref())?)
+    })
+    .await?;
+    read_document_detail(window, session, key).await
 }
 
 #[tauri::command]
@@ -324,24 +367,44 @@ pub(crate) async fn list_organize_overview(
     window: WebviewWindow,
     session: String,
 ) -> CommandResult<OrganizeOverviewDto> {
-    read_workspace(window, session, |storage| {
-        Ok(storage.list_organize_overview()?)
+    let app = window.app_handle().clone();
+    let (mut overview, workspace) = read_workspace(window, session, |storage| {
+        Ok((
+            storage.list_organize_overview()?,
+            storage.workspace_handle(),
+        ))
     })
-    .await
+    .await?;
+    let (organizing, error) = buffer_runtime_status(&app, &workspace);
+    overview.buffer_organizing = organizing;
+    overview.buffer_error = if overview.buffer_queue.is_empty() || organizing {
+        None
+    } else {
+        error.or(overview.buffer_error)
+    };
+    Ok(overview)
 }
 
 async fn update_buffer(
     window: WebviewWindow,
     session: String,
+    explicit: bool,
     action: impl FnOnce(&mut Storage) -> Result<(), StorageError> + Send + 'static,
 ) -> CommandResult<OrganizeOverviewDto> {
     let app = window.app_handle().clone();
-    let (workspace, seconds) = with_workspace(window.clone(), session.clone(), move |storage| {
-        action(storage)?;
-        Ok((storage.workspace_handle(), storage.buffer_seconds_left()?))
-    })
-    .await?;
-    wake_buffer(&app, workspace, seconds);
+    let (workspace, seconds, empty) =
+        with_workspace(window.clone(), session.clone(), move |storage| {
+            action(storage)?;
+            let empty = storage.list_organize_overview()?.buffer_queue.is_empty();
+            Ok((
+                storage.workspace_handle(),
+                storage.buffer_seconds_left()?,
+                empty,
+            ))
+        })
+        .await?;
+    clear_buffer_error_if_empty(&app, &workspace, empty);
+    wake_buffer(&app, workspace, seconds, explicit);
     list_organize_overview(window, session).await
 }
 
@@ -351,7 +414,7 @@ pub(crate) async fn cancel_buffer_item(
     session: String,
     item_id: String,
 ) -> CommandResult<OrganizeOverviewDto> {
-    update_buffer(window, session, move |storage| {
+    update_buffer(window, session, false, move |storage| {
         storage.cancel_buffer_item(&item_id)
     })
     .await
@@ -362,7 +425,7 @@ pub(crate) async fn flush_buffer_now(
     window: WebviewWindow,
     session: String,
 ) -> CommandResult<OrganizeOverviewDto> {
-    update_buffer(window, session, |storage| storage.flush_buffer_now()).await
+    update_buffer(window, session, true, |storage| storage.flush_buffer_now()).await
 }
 
 #[tauri::command]
